@@ -3,7 +3,8 @@ import sys
 
 
 __package__ = "trainer"
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.append(PROJECT_ROOT)
 
 import argparse  # 命令行参数解析
 import time  # 时间统计
@@ -15,7 +16,7 @@ from torch import optim  # 优化器
 from torch.nn.parallel import DistributedDataParallel  # 分布式数据并行
 from torch.utils.data import DataLoader, DistributedSampler  # 数据加载器
 
-from model.MokioModel import MokioMindConfig
+from model.model import MokioMindConfig
 from dataset.lm_dataset import PretrainDataset
 from trainer.trainer_utils import (  # 训练工具函数
     get_lr,
@@ -36,16 +37,24 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
     start_time = time.time()  # 记录开始时间
 
     # 遍历数据批次
+    effective_iters = min(iters, args.max_steps) if args.max_steps > 0 else iters
     for step, (input_ids, labels, attention_mask) in enumerate(
         loader, start=start_step + 1
     ):
+        if args.max_steps > 0 and step > args.max_steps:
+            break
+
         input_ids = input_ids.to(args.device)
         labels = labels.to(args.device)
         attention_mask = attention_mask.to(
             args.device
         )  # ！修正：接收并转移 attention_mask
 
-        lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate)
+        lr = get_lr(
+            epoch * effective_iters + step,
+            args.epochs * effective_iters,
+            args.learning_rate,
+        )
 
         for param_group in optimizer.param_groups:
             param_group["lr"] = lr
@@ -64,7 +73,8 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
 
         scaler.scale(loss).backward()
 
-        if step % args.accumulation_steps == 0:
+        is_last_step = step == effective_iters
+        if step % args.accumulation_steps == 0 or is_last_step:
             # scaler.unscale_(): 还原梯度的真实值
             scaler.unscale_(optimizer)
 
@@ -78,15 +88,16 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
 
             optimizer.zero_grad(set_to_none=True)
 
-        if step % args.log_interval == 0 or step == iters:
+        if step % args.log_interval == 0 or is_last_step:
             spend_time = time.time() - start_time
             current_loss = loss.item() * args.accumulation_steps  # 恢复真实损失值
             current_lr = optimizer.param_groups[-1]["lr"]  # 当前学习率
 
-            eta_min = spend_time / (step + 1) * iters // 60 - spend_time // 60
+            done_steps = max(1, step - start_step)
+            eta_min = spend_time / done_steps * max(0, effective_iters - step) // 60
 
             Logger(
-                f"Epoch:[{epoch + 1}/{args.epochs}]({step}/{iters}) loss:{current_loss:.6f} lr:{current_lr:.12f} epoch_Time:{eta_min}min:"
+                f"Epoch:[{epoch + 1}/{args.epochs}]({step}/{effective_iters}) loss:{current_loss:.6f} lr:{current_lr:.12f} epoch_Time:{eta_min}min:"
             )
 
             # 记录到实验跟踪系统
@@ -95,14 +106,17 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
                     {"loss": current_loss, "lr": current_lr, "epoch_Time": eta_min}
                 )
 
-        if (step % args.save_interval == 0 or step == iters) and is_main_process():
+        if (step % args.save_interval == 0 or is_last_step) and is_main_process():
             model.eval()  # 切换到评估模式
 
             # 构建保存路径
             moe_suffix = (
                 "_moe" if hasattr(lm_config, "use_moe") and lm_config.use_moe else ""
             )
-            ckp = f"{args.save_dir}/{args.save_weight}_{lm_config.hidden_size}{moe_suffix}.pth"
+            ckp = os.path.join(
+                args.save_dir,
+                f"{args.save_weight}_{lm_config.hidden_size}{moe_suffix}.pth",
+            )
 
             # 📚 分布式模型保存知识点
             # DDP模型需要通过.module访问真正的模型
@@ -126,7 +140,7 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
                 epoch=epoch,
                 step=step,
                 wandb=wandb,
-                save_dir="../checkpoints",  # ！修正：原"checkpoints"缺少../前缀
+                save_dir=args.checkpoint_dir,
             )
 
             model.train()  # 恢复训练模式
@@ -137,8 +151,17 @@ if __name__ == "__main__":
 
     # ========== 基础训练参数 ==========
     parser.add_argument(
-        "--save_dir", type=str, default="../out", help="模型保存目录"
-    )  # ！修正：原"out"缺少../前缀
+        "--save_dir",
+        type=str,
+        default=os.path.join(PROJECT_ROOT, "out"),
+        help="模型保存目录",
+    )
+    parser.add_argument(
+        "--checkpoint_dir",
+        type=str,
+        default=os.path.join(PROJECT_ROOT, "checkpoints"),
+        help="断点续训检查点保存目录（上 Colab 时可直接指到 Google Drive）",
+    )
     parser.add_argument(
         "--save_weight", default="pretrain", type=str, help="保存权重的前缀名"
     )
@@ -147,6 +170,12 @@ if __name__ == "__main__":
     )
     parser.add_argument("--batch_size", type=int, default=32, help="batch size")
     parser.add_argument("--learning_rate", type=float, default=5e-4, help="初始学习率")
+    parser.add_argument(
+        "--max_steps",
+        type=int,
+        default=0,
+        help="每个 epoch 最多训练步数（0 表示不限制，本地快速验证可设为例如 50）",
+    )
 
     # ========== 硬件和性能参数 ==========
     parser.add_argument(
@@ -184,7 +213,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--data_path",
         type=str,
-        default="../dataset/pretrain_hq.jsonl",  # ！修正：原"dataset/..."缺少../前缀
+        default=os.path.join(PROJECT_ROOT, "dataset", "pretrain_hq.jsonl"),
         help="预训练数据路径",
     )
     parser.add_argument(
@@ -234,6 +263,7 @@ if __name__ == "__main__":
     - 尝试加载断点续训数据
     """
     os.makedirs(args.save_dir, exist_ok=True)  # 确保保存目录存在
+    os.makedirs(args.checkpoint_dir, exist_ok=True)  # 确保检查点目录存在
 
     # 创建MiniMind模型配置
     lm_config = MokioMindConfig(
@@ -246,8 +276,8 @@ if __name__ == "__main__":
     # 如果开启了断点续训，尝试加载之前的训练状态
     ckp_data = (
         lm_checkpoint(
-            lm_config, weight=args.save_weight, save_dir="../checkpoints"
-        )  # ！修正：原"checkpoints"缺少../前缀
+            lm_config, weight=args.save_weight, save_dir=args.checkpoint_dir
+        )
         if args.from_resume == 1
         else None
     )
@@ -265,7 +295,9 @@ if __name__ == "__main__":
     # 📚 上下文管理器知识点
     # CPU不支持autocast，使用nullcontext作为空操作
     autocast_ctx = (
-        nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
+        nullcontext()
+        if device_type == "cpu"
+        else torch.amp.autocast(device_type="cuda", dtype=dtype)
     )
 
     # ========== 4. 配置WandB实验跟踪 ==========
@@ -307,7 +339,9 @@ if __name__ == "__main__":
 
     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
 
-    scaler = torch.cuda.amp.GradScaler(enabled=(args.dtype == "float16"))
+    scaler = torch.amp.GradScaler(
+        "cuda", enabled=(device_type == "cuda" and args.dtype == "float16")
+    )
 
     optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
 

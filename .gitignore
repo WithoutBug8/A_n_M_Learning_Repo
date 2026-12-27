@@ -98,6 +98,10 @@ cover/
 *.onnx
 *.pb
 checkpoints/
+out/
+
+# Large datasets
+*.jsonl
 
 # Experiment tracking
 wandb/
