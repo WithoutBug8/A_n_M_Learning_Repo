@@ -2,27 +2,27 @@
 
 ### Description
 
-- 这是我入门学习**测量与评估**时存放文件的仓库，特此在`Github`备份一份，防止数据丢失
+- 这是我在读PhD的时候学习一些计算机领域的知识时存放文件的仓库，特此在`Github`备份一份，防止数据丢失
+  - 开始时间：2025年10月3日(虽然这个时间还没有开始博士生涯)
 
 ### Index
 
 1. 机器学习[Machine Learning](./Machine%20Learning)
 2. 深度学习[Deep Learning](./Deep%20Learning)
 3. 生成式AI[Generative AI](./Generative%20AI)
-4. 生成式AI时代下的机器学习[GenAI_ML](./NTU_Lee_HungYi_ML_GenAI_2025)
 4. Linux[基础操作指令](./Linux_basic)
 5. Vibe Codeing[一些入门指南](./Vibe_coding/)
 6. LangChain_RAG[项目入门实战](./LangChain_RAG/)
+7. Lora微调[一些使用方法](./LoRA/)
+8. Transformer架构[基础知识](./Transformer/)
 
 ### Plan
 
 1. 教育统计与测量的基础知识
 2. PyTorch 深度学习
-3. Scikit-Learn 机器学习
-4. ✔️ NumPy/Pandas/Matplotlib 数据处理
-5. 生成式AI
-6. R语言入门
-7. Linux的基础操作
+3. ✔️ NumPy/Pandas/Matplotlib 数据处理
+4. 生成式AI
+5. Linux的基础操作
 
 ### Notes
 
