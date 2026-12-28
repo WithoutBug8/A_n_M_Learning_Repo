@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🧠 MiniMind-26M：从 0 手敲代码实现迷你大语言模型
+# 🧠 MiniMind-26M: Building & Training a Mini LLM From Scratch
 
 <p>
   <a href="https://huggingface.co/OttO20/minimind-26m">
@@ -14,92 +14,96 @@
   <img src="https://img.shields.io/badge/License-Apache%202.0-green?style=flat-square" alt="License"/>
 </p>
 
-> 一个大模型新手的完整实战仓库：<br/>
-> **从零手写 Transformer → 全量 Pre-train → Full SFT / DPO / LoRA 后训练 → 无损导出 LLaMA & F16 GGUF → 本地 Ollama 运行**
+<p>
+  <b>🌐 English</b> | <a href="./README_zh.md">中文文档</a>
+</p>
 
-🤗 **模型权重与双语 Model Card 已发布至 HuggingFace**：[**`OttO20/minimind-26m`**](https://huggingface.co/OttO20/minimind-26m)（[中文介绍](https://huggingface.co/OttO20/minimind-26m/blob/main/README_zh.md)）
+> A hands-on, end-to-end LLM engineering project:<br/>
+> **Transformer From Scratch → Full Pre-training → Full SFT / DPO / LoRA → Lossless LLaMA & F16 GGUF Export → Local Ollama Inference**
+
+🤗 **Model Weights & Bilingual Model Card on HuggingFace**: [**`OttO20/minimind-26m`**](https://huggingface.co/OttO20/minimind-26m) ([中文文档](https://huggingface.co/OttO20/minimind-26m/blob/main/README_zh.md))
 
 </div>
 
 ---
 
-## 一、项目简介与成果一览
+## 1. Overview & Training Results
 
-本项目从零用 PyTorch 实现了现代大语言模型核心结构（`MokioMind`：**RMSNorm + RoPE/YaRN + GQA + KV Cache + SwiGLU + MoE 支持**），并在 Google Colab（A100 / L4）上跑通了完整训练链路，最终将权重无损映射为标准 HuggingFace `LlamaForCausalLM`（`max |logits diff| = 0.000000e+00`）及 **~50 MB 的 F16 GGUF** 上传至 HuggingFace。
+This project implements a modern Large Language Model architecture (`MokioMind`: **RMSNorm + RoPE/YaRN + GQA + KV Cache + SwiGLU + optional MoE**) line-by-line in PyTorch from scratch, runs the full pre-training and post-training pipeline on Google Colab (A100 / L4), and losslessly maps the trained weights to standard HuggingFace `LlamaForCausalLM` (`max |logits diff| = 0.000000e+00`) as well as **~50 MB F16 GGUF** files hosted on HuggingFace.
 
-| 阶段 | 对应脚本 | 训练数据 | 实测 Loss 变化 | HuggingFace 模型目录 |
+| Stage | Training Script | Dataset | Loss Progression | HuggingFace Subfolder |
 | --- | --- | --- | --- | --- |
-| **Stage 0: Pre-train** | [`trainer/train_pretrain.py`](./trainer/train_pretrain.py) | `pretrain_t2t.jsonl` (846 万条, 1 epoch) | `7.12 → ~3.x` | [`minimind-26m-pretrain/`](https://huggingface.co/OttO20/minimind-26m/tree/main/minimind-26m-pretrain) |
-| **Stage 1: Full SFT** | [`trainer/train_full_sft.py`](./trainer/train_full_sft.py) | `sft_t2t_mini.jsonl` (90.5 万条, 2 epochs) | **`1.85 → 1.56`** | [`minimind-26m-sft/`](https://huggingface.co/OttO20/minimind-26m/tree/main/minimind-26m-sft) |
-| **Stage 2: DPO** | [`trainer/train_dpo.py`](./trainer/train_dpo.py) | `dpo.jsonl` (1.7 万对, 2 epochs) | `0.6930 → 0.6893` | [`minimind-26m-dpo/`](https://huggingface.co/OttO20/minimind-26m/tree/main/minimind-26m-dpo) |
-| **Stage 3: LoRA** | [`trainer/train_lora.py`](./trainer/train_lora.py) | `lora_identity.jsonl` (91 条, r=8, 0.82% 参数) | **`2.25 → 0.24`** | [`minimind-26m-lora-identity/`](https://huggingface.co/OttO20/minimind-26m/tree/main/minimind-26m-lora-identity) |
-| **Stage 4: RL (实验)** | [`train_grpo.py`](./trainer/train_grpo.py) / [`train_ppo.py`](./trainer/train_ppo.py) | `rlaif.jsonl`（代码已实现，待后续继续实验） | — | — |
+| **Stage 0: Pre-train** | [`trainer/train_pretrain.py`](./trainer/train_pretrain.py) | `pretrain_t2t.jsonl` (8.46M samples, 1 epoch) | `7.12 → ~3.x` | [`minimind-26m-pretrain/`](https://huggingface.co/OttO20/minimind-26m/tree/main/minimind-26m-pretrain) |
+| **Stage 1: Full SFT** | [`trainer/train_full_sft.py`](./trainer/train_full_sft.py) | `sft_t2t_mini.jsonl` (905K samples, 2 epochs) | **`1.85 → 1.56`** | [`minimind-26m-sft/`](https://huggingface.co/OttO20/minimind-26m/tree/main/minimind-26m-sft) |
+| **Stage 2: DPO** | [`trainer/train_dpo.py`](./trainer/train_dpo.py) | `dpo.jsonl` (17K pairs, 2 epochs) | `0.6930 → 0.6893` | [`minimind-26m-dpo/`](https://huggingface.co/OttO20/minimind-26m/tree/main/minimind-26m-dpo) |
+| **Stage 3: LoRA** | [`trainer/train_lora.py`](./trainer/train_lora.py) | `lora_identity.jsonl` (91 samples, r=8, 0.82% params) | **`2.25 → 0.24`** | [`minimind-26m-lora-identity/`](https://huggingface.co/OttO20/minimind-26m/tree/main/minimind-26m-lora-identity) |
+| **Stage 4: RL (WIP)** | [`train_grpo.py`](./trainer/train_grpo.py) / [`train_ppo.py`](./trainer/train_ppo.py) | `rlaif.jsonl` (implemented; further experiments ongoing) | — | — |
 
 ---
 
-## 二、模型架构图
+## 2. Model Architecture
 
 <div align="center">
-  <img src="./notes/img/LLM-structure.jpg" alt="MiniMind Dense 架构图" width="85%"/>
-  <p><sub><i>Dense 主线模型架构（25.83M：8 层 / 512 维 / 8 Q-Heads + 2 KV-Heads / 6400 词表）</i></sub></p>
+  <img src="./notes/img/LLM-structure.jpg" alt="MiniMind Dense Architecture" width="85%"/>
+  <p><sub><i>Dense Model Architecture (25.83M: 8 layers / 512 hidden / 8 Q-Heads + 2 KV-Heads / 6400 vocab)</i></sub></p>
 </div>
 
 <details>
-<summary>📐 点击展开 MoE 扩展架构图</summary>
+<summary>📐 Click to expand the MoE Architecture Diagram</summary>
 
 <div align="center">
-  <img src="./notes/img/LLM-structure-moe.jpg" alt="MiniMind MoE 架构图" width="85%"/>
+  <img src="./notes/img/LLM-structure-moe.jpg" alt="MiniMind MoE Architecture" width="85%"/>
 </div>
 
 </details>
 
 ---
 
-## 三、项目目录结构
+## 3. Repository Structure
 
 ```text
 minimind/
 ├── model/
-│   ├── model.py                     # 核心模型 MokioMind（RMSNorm / RoPE+YaRN / GQA / SwiGLU / MoE / DynamicCache）
-│   ├── model_lora.py                # 手写 LoRA 注入、保存、加载与无损合并
-│   ├── tokenizer.json               # MiniMind 6400 词表 BPE Tokenizer
-│   └── tokenizer_config.json        # ChatML 对话模板与特殊 Token 配置
+│   ├── model.py                      # Core MokioMind model (RMSNorm / RoPE+YaRN / GQA / SwiGLU / MoE / DynamicCache)
+│   ├── model_lora.py                 # From-scratch LoRA injection, save/load, and lossless weight merging
+│   ├── tokenizer.json                # MiniMind 6400-vocab BPE tokenizer
+│   └── tokenizer_config.json         # ChatML chat template & special tokens
 ├── dataset/
-│   └── lm_dataset.py                # Pretrain / SFT（含 Tool Call & Reasoning）/ DPO / RLAIF 数据集
+│   └── lm_dataset.py                 # Pretrain / SFT (with Tool Call & Reasoning) / DPO / RLAIF datasets
 ├── trainer/
-│   ├── train_pretrain.py            # 预训练脚本（BF16 + 断点续训 + DDP）
-│   ├── train_full_sft.py            # 全量 SFT & Reasoning 冷启动（TF32 + Fused AdamW + torch.compile）
-│   ├── train_dpo.py                 # DPO 直接偏好优化
-│   ├── train_lora.py                # LoRA 参数高效微调
-│   ├── train_grpo.py / train_ppo.py # GRPO & PPO 在线强化学习实现
-│   └── trainer_utils.py             # 学习率调度、检查点管理、Reward 模型加载等通用工具
+│   ├── train_pretrain.py             # Pre-training (BF16 + resume checkpoints + DDP)
+│   ├── train_full_sft.py             # Full SFT & Reasoning cold-start (TF32 + Fused AdamW + torch.compile)
+│   ├── train_dpo.py                  # Direct Preference Optimization (DPO)
+│   ├── train_lora.py                 # Parameter-efficient LoRA fine-tuning
+│   ├── train_grpo.py / train_ppo.py  # Online RL implementations (GRPO & PPO)
+│   └── trainer_utils.py              # LR scheduling, checkpointing, and reward model loading utilities
 ├── scripts/
-│   └── convert_to_hf_llama.py       # 无损转换为标准 HuggingFace LlamaForCausalLM + 生成 Ollama Modelfile
-├── eval_llm.py                      # 多阶段固定 5 题验收 & 终端交互式聊天脚本
-├── Colab_training_minimind.ipynb    # Colab 预训练实战 Notebook
-├── Colab_posttrain_minimind.ipynb   # Colab 后训练 + GGUF 导出 + 推送 HuggingFace 一站式 Notebook
-├── HF_README_en.md / HF_README_zh.md# 同步至 HuggingFace 仓库的中英文 Model Card
-└── notes/                           # 从零手写全过程学习笔记与原理解析
+│   └── convert_to_hf_llama.py        # Lossless conversion to HF LlamaForCausalLM + Ollama Modelfile generator
+├── eval_llm.py                       # Fixed 5-prompt benchmark & interactive CLI chat evaluation
+├── Colab_training_minimind.ipynb     # End-to-end Google Colab pre-training notebook
+├── Colab_posttrain_minimind.ipynb    # Post-training + GGUF export + HuggingFace upload notebook
+├── HF_README_en.md / HF_README_zh.md # Bilingual Model Cards synced to HuggingFace
+└── notes/                            # Detailed study notes & derivations (Chinese)
 ```
 
 ---
 
-## 四、学习笔记目录
+## 4. Study Notes (`./notes/`)
 
-所有开发过程中整理的核心原理、公式推导与踩坑复盘都存放在 [`notes/`](./notes/README.md)：
+Detailed technical notes, math derivations, and engineering takeaways written during development (in Chinese):
 
-1. [01_RMSNorm学习笔记.md](./notes/01_RMSNorm学习笔记.md) — RMSNorm 原理、手算示例与 LayerNorm 对比
-2. [02_RoPE&YaRN学习笔记.md](./notes/02_RoPE&YaRN学习笔记.md) — RoPE 旋转位置编码几何直觉与 YaRN 长度外推
-3. [03_GQA学习笔记.md](./notes/03_GQA学习笔记.md) — GQA 分组查询注意力与 KV Cache 推理加速原理
-4. [04_训练的一些碎碎念.md](./notes/04_训练的一些碎碎念.md) — 预训练与工程加速实战思考
-5. [05_SFT学习笔记.md](./notes/05_SFT学习笔记.md) — SFT 稀疏标签掩码、Chat Template 与数据格式
-6. [06_对齐的一些笔记.md](./notes/06_对齐的一些笔记.md) — DPO / LoRA / RLHF 对齐原理笔记
+1. [01_RMSNorm学习笔记.md](./notes/01_RMSNorm学习笔记.md) — RMSNorm intuition, hand-worked example & comparison with LayerNorm
+2. [02_RoPE&YaRN学习笔记.md](./notes/02_RoPE&YaRN学习笔记.md) — Geometric intuition of RoPE & YaRN context-length extrapolation
+3. [03_GQA学习笔记.md](./notes/03_GQA学习笔记.md) — Grouped-Query Attention (GQA) & KV Cache Prefill/Decode acceleration
+4. [04_训练的一些碎碎念.md](./notes/04_训练的一些碎碎念.md) — Pre-training & GPU performance optimization notes
+5. [05_SFT学习笔记.md](./notes/05_SFT学习笔记.md) — Sparse assistant-only label masking, chat templates & SFT data formatting
+6. [06_对齐的一些笔记.md](./notes/06_对齐的一些笔记.md) — Post-training alignment notes (DPO / LoRA / RLHF)
 
 ---
 
-## 五、快速体验
+## 5. Quick Start
 
-### 1. 直接用 Ollama 体验已训好的模型（推荐，从 HuggingFace 拉取仅 ~50 MB）
+### 1. Run the Pre-trained & Post-trained Models Locally via Ollama (~50 MB each)
 ```bash
 hf download OttO20/minimind-26m --local-dir ./minimind-26m
 cd minimind-26m/minimind-26m-sft
@@ -107,23 +111,23 @@ ollama create minimind-sft -f Modelfile
 ollama run minimind-sft
 ```
 
-### 2. 本地搭建开发环境（使用 `uv`）
+### 2. Local Development Setup (`uv`)
 ```bash
 cd minimind
 uv sync
 
-# 本地推理验收（需先将 .pth 权重放到 out/）
+# Run interactive local inference (after placing .pth weights in out/)
 uv run python eval_llm.py --load_weight full_sft --mode chat --interactive
 ```
 
-### 3. 在 Google Colab 复现完整训练
-- 预训练流程：打开 [`Colab_training_minimind.ipynb`](./Colab_training_minimind.ipynb)
-- 后训练 + 导出 GGUF + 推送 HuggingFace：打开 [`Colab_posttrain_minimind.ipynb`](./Colab_posttrain_minimind.ipynb)
+### 3. Reproduce Training on Google Colab
+- **Pre-training**: Open [`Colab_training_minimind.ipynb`](./Colab_training_minimind.ipynb)
+- **Post-training + GGUF Export + HF Upload**: Open [`Colab_posttrain_minimind.ipynb`](./Colab_posttrain_minimind.ipynb)
 
 ---
 
-## 六、致谢
+## 6. Acknowledgements
 
-- 感谢开源项目 [jingyaogong/minimind](https://github.com/jingyaogong/minimind) 提供的精简架构、词表与开源数据集；
-- 感谢 Bilibili UP 主 [木乔_Mokio](https://space.bilibili.com/661890559) 的手敲代码系列视频教程；
-- 感谢 [HuggingFace](https://huggingface.co/)、[llama.cpp](https://github.com/ggml-org/llama.cpp) 与 [Ollama](https://ollama.com/) 生态，让自训小模型能完整走完从训练到部署的最后一公里。
+- [jingyaogong/minimind](https://github.com/jingyaogong/minimind) for the clean compact LLM design, tokenizer, and open datasets;
+- Bilibili creator [木乔_Mokio](https://space.bilibili.com/661890559) for the step-by-step from-scratch coding tutorials;
+- The [HuggingFace](https://huggingface.co/), [llama.cpp](https://github.com/ggml-org/llama.cpp), and [Ollama](https://ollama.com/) ecosystems for making end-to-end training and local deployment effortless.
