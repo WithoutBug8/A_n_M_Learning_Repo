@@ -37,6 +37,9 @@ base_model:
   <img src="https://img.shields.io/badge/Arch-LLaMA%20%7C%20GQA%20%7C%20SwiGLU-8A2BE2?style=flat-square" alt="Architecture"/>
   <img src="https://img.shields.io/badge/GGUF-F16%20(~50MB)-00B894?style=flat-square" alt="GGUF"/>
   <img src="https://img.shields.io/badge/Ollama-Ready-black?style=flat-square" alt="Ollama"/>
+  <a href="https://swanlab.cn/@WithoutBug8">
+    <img src="https://img.shields.io/badge/SwanLab-训练曲线日志-3B82F6?style=flat-square" alt="SwanLab"/>
+  </a>
   <img src="https://img.shields.io/badge/License-Apache%202.0-green?style=flat-square" alt="License"/>
 </p>
 
