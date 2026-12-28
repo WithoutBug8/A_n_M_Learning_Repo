@@ -1,8 +1,9 @@
 from torch.utils.data import Dataset
 import torch
+import json
 import os
 import random
-from datasets import load_dataset
+from datasets import load_dataset, Features, Value
 
 # 禁用 HuggingFace tokenizer 的多进程并行，避免在 DataLoader 多进程环境中产生死锁
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -34,7 +35,12 @@ def pre_processing_chat(conversations, add_system_ratio=0.2):
         "You are a knowledgeable AI. Try your best to provide accurate information.",
         "You are minimind, a small but useful language model.",
     ]
-    if conversations and conversations[0].get("role") != "system":
+    if not conversations:
+        return conversations
+    # tool use 数据完整保留不做处理
+    if any(conv.get("tools") or conv.get("functions") for conv in conversations):
+        return conversations
+    if conversations[0].get("role") != "system":
         if random.random() < add_system_ratio:
             return [
                 {"role": "system", "content": random.choice(SYSTEM_PROMPTS)}
@@ -132,7 +138,27 @@ class SFTDataset(Dataset):
         super().__init__()
         self.tokenizer = tokenizer
         self.max_length = max_length
-        self.samples = load_dataset("json", data_files=jsonl_path, split="train")
+        # MiniMind-3 的 sft_t2t 数据中 tools/tool_calls/reasoning_content 序列化为字符串，
+        # 显式声明 Features 可兼容含/不含这些字段的任意 SFT/LoRA JSONL 数据集
+        features = Features(
+            {
+                "conversations": [
+                    {
+                        "role": Value("string"),
+                        "content": Value("string"),
+                        "reasoning_content": Value("string"),
+                        "tools": Value("string"),
+                        "tool_calls": Value("string"),
+                    }
+                ]
+            }
+        )
+        try:
+            self.samples = load_dataset(
+                "json", data_files=jsonl_path, split="train", features=features
+            )
+        except Exception:
+            self.samples = load_dataset("json", data_files=jsonl_path, split="train")
         # 预先 tokenize assistant 回复的起始标记（BOS + "assistant\n"）
         # 用于在 generate_labels 中定位每段 assistant 回复的开始位置
         self.bos_id = tokenizer(
@@ -152,22 +178,32 @@ class SFTDataset(Dataset):
         将多轮对话转换为模型输入的字符串。
 
         特点：
-        - 复制原始 conversations，防止修改原始数据。
-        - 检测 system 消息中是否携带 functions 字段（function calling 场景），
-          若有则透传给 apply_chat_template，生成标准 tool-use 格式的提示词。
+        - 兼容 MiniMind-3 中以 JSON 字符串存储的 tools / tool_calls 字段，
+          先反序列化为 Python 对象，避免 Jinja 模板遍历字符串时报错。
+        - 同时向后兼容旧版 system 消息中的 functions 字段。
         - add_generation_prompt=False：不在末尾追加"请模型续写"的 prompt，
           因为训练时需要完整的 input+output 序列，而非开放续写。
         """
-        messages = conversations.copy()
-        tools = (
-            conversations[0]["functions"]
-            if (
-                conversations
-                and conversations[0]["role"] == "system"
-                and conversations[0].get("functions")
-            )
-            else None
-        )
+        messages = []
+        tools = None
+        for message in conversations:
+            msg = dict(message)
+            if msg.get("role") == "system":
+                raw_tools = msg.get("tools") or msg.get("functions")
+                if raw_tools:
+                    tools = (
+                        json.loads(raw_tools)
+                        if isinstance(raw_tools, str)
+                        else raw_tools
+                    )
+            if msg.get("tool_calls"):
+                if isinstance(msg["tool_calls"], str):
+                    msg["tool_calls"] = json.loads(msg["tool_calls"])
+            else:
+                msg.pop("tool_calls", None)
+            if msg.get("reasoning_content") is None:
+                msg.pop("reasoning_content", None)
+            messages.append(msg)
         return self.tokenizer.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=False, tools=tools
         )
