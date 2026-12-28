@@ -175,12 +175,16 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
             (-x[..., x.shape[-1] // 2 :], x[..., : x.shape[-1] // 2]), dim=-1
         )
 
-    q_embed = (q * cos.unsqueeze(unsqueeze_dim)) + (
-        rotate_half(q) * sin.unsqueeze(unsqueeze_dim)
-    )
-    k_embed = (k * cos.unsqueeze(unsqueeze_dim)) + (
-        rotate_half(k) * sin.unsqueeze(unsqueeze_dim)
-    )
+    # 兼容 2D [seq_len, head_dim] 和 3D [bsz, seq_len, head_dim]（用于左填充 position_ids）
+    if cos.dim() == 3:
+        cos_u = cos.unsqueeze(2)
+        sin_u = sin.unsqueeze(2)
+    else:
+        cos_u = cos.unsqueeze(unsqueeze_dim)
+        sin_u = sin.unsqueeze(unsqueeze_dim)
+
+    q_embed = (q * cos_u) + (rotate_half(q) * sin_u)
+    k_embed = (k * cos_u) + (rotate_half(k) * sin_u)
     return q_embed, k_embed
 
 
@@ -197,8 +201,9 @@ def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
 
 
 class Attention(nn.Module):
-    def __init__(self, args: MokioMindConfig):
+    def __init__(self, args: MokioMindConfig, layer_id: int = 0):
         super().__init__()
+        self.layer_id = layer_id
 
         self.num_key_value_heads = (
             args.num_attention_heads
@@ -251,19 +256,42 @@ class Attention(nn.Module):
         cos, sin = position_embeddings
         xq, xk = apply_rotary_pos_emb(xq, xk, cos, sin)
 
-        # kv_cache实现
-        if past_key_value is not None:
-            xk = torch.cat([past_key_value[0], xk], dim=1)
-            xv = torch.cat([past_key_value[1], xv], dim=1)
-        past_kv = (xk, xv) if use_cache else None
+        # kv_cache 实现：同时兼容 HuggingFace DynamicCache (transformers 4.x/5.x) 与旧版 tuple cache
+        use_hf_cache = past_key_value is not None and hasattr(past_key_value, "update")
+        if use_hf_cache:
+            past_len = past_key_value.get_seq_length(self.layer_id)
+            xq = xq.transpose(1, 2)
+            xk_t, xv_t = xk.transpose(1, 2), xv.transpose(1, 2)
+            xk_t, xv_t = past_key_value.update(xk_t, xv_t, self.layer_id)
+            past_kv = past_key_value
+            if self.n_rep == 1:
+                xk, xv = xk_t, xv_t
+            else:
+                kv_len = xk_t.shape[2]
+                xk = (
+                    xk_t[:, :, None, :, :]
+                    .expand(bsz, self.n_local_kv_heads, self.n_rep, kv_len, self.head_dim)
+                    .reshape(bsz, self.n_local_heads, kv_len, self.head_dim)
+                )
+                xv = (
+                    xv_t[:, :, None, :, :]
+                    .expand(bsz, self.n_local_kv_heads, self.n_rep, kv_len, self.head_dim)
+                    .reshape(bsz, self.n_local_heads, kv_len, self.head_dim)
+                )
+        else:
+            past_len = past_key_value[0].shape[1] if past_key_value is not None else 0
+            if past_key_value is not None:
+                xk = torch.cat([past_key_value[0], xk], dim=1)
+                xv = torch.cat([past_key_value[1], xv], dim=1)
+            past_kv = (xk, xv) if use_cache else None
 
-        xq, xk, xv = (
-            xq.transpose(1, 2),
-            repeat_kv(xk, self.n_rep).transpose(1, 2),
-            repeat_kv(xv, self.n_rep).transpose(1, 2),
-        )
+            xq, xk, xv = (
+                xq.transpose(1, 2),
+                repeat_kv(xk, self.n_rep).transpose(1, 2),
+                repeat_kv(xv, self.n_rep).transpose(1, 2),
+            )
 
-        if self.flash and (seq_len > 1) and (past_key_value is None):
+        if self.flash and (seq_len > 1) and (past_len == 0):
             if attention_mask is None:
                 output = F.scaled_dot_product_attention(
                     xq,
@@ -294,14 +322,18 @@ class Attention(nn.Module):
                 )
         else:
             scores = (xq @ xk.transpose(-2, -1)) / math.sqrt(self.head_dim)
-            scores[:, :, :, -seq_len:] += torch.triu(
-                torch.full((seq_len, seq_len), float("-inf"), device=scores.device),
-                diagonal=1,
-            )
+            if seq_len > 1:
+                scores[:, :, :, -seq_len:] += torch.triu(
+                    torch.full((seq_len, seq_len), float("-inf"), device=scores.device),
+                    diagonal=1,
+                )
 
             if attention_mask is not None:
-                extended_attention_mask = attention_mask.unsqueeze(1).unsqueeze(2)
-                extended_attention_mask = (1.0 - extended_attention_mask) * -1e9
+                # 兼容 attention_mask 长度与当前 kv_len 一致（含左填充多步 decode）
+                kv_len = scores.shape[-1]
+                mask_slice = attention_mask[:, -kv_len:]
+                extended_attention_mask = mask_slice.unsqueeze(1).unsqueeze(2)
+                extended_attention_mask = (1.0 - extended_attention_mask.to(scores.dtype)) * -1e9
                 scores = scores + extended_attention_mask
 
             scores = F.softmax(scores.float(), dim=-1).type_as(xq)
@@ -508,7 +540,7 @@ class MokioMindBlock(nn.Module):
         self.num_attention_heads = config.num_attention_heads
         self.hidden_size = config.hidden_size
         self.head_dim = config.hidden_size // config.num_attention_heads
-        self.self_attention = Attention(config)
+        self.self_attention = Attention(config, layer_id=layer_id)
 
         self.layer_id = layer_id
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -577,33 +609,48 @@ class MokioMindModel(nn.Module):
         attention_mask: Optional[torch.Tensor] = None,
         past_key_values: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None,
         use_cache: bool = False,
+        position_ids: Optional[torch.Tensor] = None,
         **kwargs,
     ):
         # input_ids: [bsz, seq_len]
         batch_size, seq_length = input_ids.shape
 
-        if hasattr(past_key_values, "layers"):
-            past_key_values = None
-
-        past_key_values = past_key_values or [None] * len(self.layers)
-
-        # 计算start_pos：如果存在past，则start_pos为已有past序列长度
-        start_pos = (
-            past_key_values[0][0].shape[1] if past_key_values[0] is not None else 0
+        use_hf_cache = (
+            past_key_values is not None
+            and hasattr(past_key_values, "update")
+            and hasattr(past_key_values, "get_seq_length")
         )
+
+        if use_hf_cache:
+            start_pos = past_key_values.get_seq_length()
+            layer_past_list = [past_key_values] * len(self.layers)
+        else:
+            layer_past_list = past_key_values or [None] * len(self.layers)
+            start_pos = (
+                layer_past_list[0][0].shape[1]
+                if layer_past_list[0] is not None
+                else 0
+            )
 
         # Embedding + dropout
         hidden_states = self.dropout(
             self.embed_tokens(input_ids)
         )  # [bsz, seq_len, hidden]
 
-        position_embeddings = (
-            self.freqs_cos[start_pos : start_pos + seq_length],
-            self.freqs_sin[start_pos : start_pos + seq_length],
-        )
+        if position_ids is not None:
+            position_embeddings = (
+                self.freqs_cos[position_ids],
+                self.freqs_sin[position_ids],
+            )
+        else:
+            position_embeddings = (
+                self.freqs_cos[start_pos : start_pos + seq_length],
+                self.freqs_sin[start_pos : start_pos + seq_length],
+            )
+
         presents = []
         for layer_idx, (layer, past_key_value) in enumerate(
-            zip(self.layers, past_key_values)
+            zip(self.layers, layer_past_list)
         ):
             hidden_states, present = layer(
                 hidden_states,
@@ -612,7 +659,8 @@ class MokioMindModel(nn.Module):
                 use_cache=use_cache,
                 attention_mask=attention_mask,
             )
-            presents.append(present)
+            if not use_hf_cache:
+                presents.append(present)
 
         hidden_states = self.norm(hidden_states)
 
@@ -627,7 +675,7 @@ class MokioMindModel(nn.Module):
             hidden_states.new_zeros(1).squeeze(),
         )
 
-        return hidden_states, presents, aux_loss
+        return hidden_states, (past_key_values if use_hf_cache else presents), aux_loss
 
 
 class MokioMindForCausalLM(PreTrainedModel, GenerationMixin):
@@ -645,14 +693,16 @@ class MokioMindForCausalLM(PreTrainedModel, GenerationMixin):
         attention_mask: Optional[torch.Tensor] = None,
         labels: Optional[torch.Tensor] = None,
         past_key_values: Optional[List[Tuple[torch.Tensor, torch.Tensor]]] = None,
+        cache: Optional[object] = None,
         use_cache: bool = False,
         logits_to_keep: Union[int, torch.Tensor] = 0,
         **args,
     ):
-        hidden_states, past_key_values, aux_loss = self.model(
+        active_cache = cache if cache is not None else past_key_values
+        hidden_states, present_cache, aux_loss = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
-            past_key_values=past_key_values,
+            past_key_values=active_cache,
             use_cache=use_cache,
             **args,
         )
@@ -677,7 +727,7 @@ class MokioMindForCausalLM(PreTrainedModel, GenerationMixin):
         output = CausalLMOutputWithPast(
             loss=loss,
             logits=logits,
-            past_key_values=past_key_values,
+            past_key_values=present_cache,
             hidden_states=hidden_states,
         )
         output.aux_loss = aux_loss

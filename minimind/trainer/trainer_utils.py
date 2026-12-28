@@ -189,6 +189,43 @@ def init_model(
     return model.to(device), tokenizer
 
 
+def load_reward_model(reward_model_path: str, device: str):
+    """加载 InternLM2 等自定义远程 Reward 模型，兼容 transformers 5.x 的 rope_scaling 行为变化。"""
+    from transformers import AutoConfig, AutoModel, AutoTokenizer
+
+    reward_config = AutoConfig.from_pretrained(
+        reward_model_path, trust_remote_code=True
+    )
+    orig_theta = getattr(reward_config, "rope_theta", None)
+    rs = getattr(reward_config, "rope_scaling", None)
+    if isinstance(rs, dict):
+        if orig_theta is None and "rope_theta" in rs:
+            orig_theta = rs["rope_theta"]
+        rope_type = rs.get("type") or rs.get("rope_type")
+        if rope_type in (None, "default"):
+            reward_config.rope_scaling = None
+        elif "type" not in rs:
+            rs = dict(rs)
+            rs["type"] = rope_type
+            reward_config.rope_scaling = rs
+    if orig_theta is not None:
+        reward_config.rope_theta = orig_theta
+    # Reward 模型仅做前向打分，关闭 KV Cache 避免兼容问题并省显存
+    reward_config.use_cache = False
+
+    reward_model = AutoModel.from_pretrained(
+        reward_model_path,
+        config=reward_config,
+        torch_dtype=torch.float16,
+        trust_remote_code=True,
+    )
+    reward_model = reward_model.to(device).eval().requires_grad_(False)
+    reward_tokenizer = AutoTokenizer.from_pretrained(
+        reward_model_path, trust_remote_code=True
+    )
+    return reward_model, reward_tokenizer
+
+
 class SkipBatchSampler(Sampler):
     def __init__(self, sampler, batch_size, skip_batches=0):
         self.sampler = sampler  #

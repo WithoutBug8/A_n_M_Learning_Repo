@@ -25,6 +25,7 @@
 
 import os
 import sys
+import shutil
 import argparse
 import warnings
 import torch
@@ -167,8 +168,16 @@ def convert_mokio_to_hf_llama(args):
         args.output_dir, safe_serialization=True
     )
 
-    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_path)
-    tokenizer.save_pretrained(args.output_dir)
+    # 直接复制原始 tokenizer 文件，避免 transformers 5.x 的 save_pretrained 写出
+    # TokenizersBackend / extra_special_tokens(list) 导致 llama.cpp (transformers 4.x) 解析报错
+    src_tok_json = os.path.join(args.tokenizer_path, "tokenizer.json")
+    src_tok_cfg = os.path.join(args.tokenizer_path, "tokenizer_config.json")
+    if os.path.exists(src_tok_json) and os.path.exists(src_tok_cfg):
+        shutil.copy2(src_tok_json, os.path.join(args.output_dir, "tokenizer.json"))
+        shutil.copy2(src_tok_cfg, os.path.join(args.output_dir, "tokenizer_config.json"))
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_path)
+        tokenizer.save_pretrained(args.output_dir)
 
     gguf_name = args.gguf_name or f"{os.path.basename(os.path.abspath(args.output_dir))}-f16.gguf"
     modelfile_text = (

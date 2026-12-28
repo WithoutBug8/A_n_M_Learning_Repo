@@ -30,6 +30,7 @@ from trainer.trainer_utils import (  # 训练工具函数
     setup_seed,
     SkipBatchSampler,
     init_model,
+    load_reward_model,
     enable_cuda_fast_mode,
     build_adamw,
 )
@@ -480,7 +481,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--data_path",
         type=str,
-        default=os.path.join(PROJECT_ROOT, "dataset", "rlaif-mini.jsonl"),
+        default=os.path.join(PROJECT_ROOT, "dataset", "rlaif.jsonl"),
         help="RLAIF数据路径",
     )
 
@@ -606,12 +607,8 @@ if __name__ == "__main__":
     critic_model = critic_model.to(args.device)
 
     # 📚 Reward模型（奖励函数）
-    reward_model = AutoModel.from_pretrained(
-        args.reward_model_path, torch_dtype=torch.float16, trust_remote_code=True
-    )
-    reward_model = reward_model.to(args.device).eval().requires_grad_(False)
-    reward_tokenizer = AutoTokenizer.from_pretrained(
-        args.reward_model_path, trust_remote_code=True
+    reward_model, reward_tokenizer = load_reward_model(
+        args.reward_model_path, args.device
     )
 
     # 📚 数据和优化器
