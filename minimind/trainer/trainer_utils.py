@@ -1,10 +1,43 @@
 import os
 import random
 import math
+import inspect
 import numpy as np
 import torch
 import torch.distributed as dist
 from torch.utils.data import Sampler
+
+
+def unwrap_model(model):
+    """剥离 DDP 与 torch.compile(_orig_mod) 包装，保证保存的 state_dict 键名干净统一。"""
+    if hasattr(model, "module"):
+        model = model.module
+    if hasattr(model, "_orig_mod"):
+        model = model._orig_mod
+    return model
+
+
+def enable_cuda_fast_mode():
+    """在支持 Ampere+ (A100/L4/H100) 的 GPU 上开启 TF32 矩阵加速与 cuDNN 自动调优。"""
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cudnn.deterministic = False
+        if hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("high")
+
+
+def build_adamw(params, lr: float, device: str):
+    """CUDA 上自动启用 fused AdamW，把几十次参数更新内核融合为单次内核，大幅加速小模型训练。"""
+    kwargs = {"lr": lr}
+    if (
+        "cuda" in str(device)
+        and torch.cuda.is_available()
+        and "fused" in inspect.signature(torch.optim.AdamW).parameters
+    ):
+        kwargs["fused"] = True
+    return torch.optim.AdamW(params, **kwargs)
 
 
 # 检查是否是主进程
@@ -66,15 +99,10 @@ def lm_checkpoint(
     resume_path = f"{save_dir}/{weight}_{lm_config.hidden_size}{moe_path}_resume.pth"
 
     if model is not None:
-        from torch.nn.parallel import DistributedDataParallel
-
-        if isinstance(model, DistributedDataParallel):
-            state_dict = model.module.state_dict()
-        else:
-            state_dict = model.state_dict()
+        state_dict = unwrap_model(model).state_dict()
 
         ckp_tmp = ckp_path + ".tmp"
-        torch.save({k: v.half() for k, v in state_dict.items()}, ckp_tmp)
+        torch.save({k: v.half().cpu() for k, v in state_dict.items()}, ckp_tmp)
         os.replace(ckp_tmp, ckp_path)
 
         wandb_id = None
@@ -97,10 +125,7 @@ def lm_checkpoint(
         for key, value in kwargs.items():
             if value is not None:
                 if hasattr(value, "state_dict"):
-                    if isinstance(value, DistributedDataParallel):
-                        resume_data[key] = value.module.state_dict()
-                    else:
-                        resume_data[key] = value.state_dict()
+                    resume_data[key] = unwrap_model(value).state_dict()
                 else:
                     resume_data[key] = value
 

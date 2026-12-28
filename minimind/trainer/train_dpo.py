@@ -3,7 +3,8 @@ import sys
 
 # 📚 Python模块系统
 __package__ = "trainer"
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.append(PROJECT_ROOT)
 
 import argparse  # 命令行参数解析
 import time  # 时间统计
@@ -16,7 +17,7 @@ from torch.nn.parallel import DistributedDataParallel  # 分布式数据并行
 from torch.utils.data import DataLoader, DistributedSampler  # 数据加载
 
 # MokioMind相关组件
-from model.MokioModel import MokioMindConfig  # 模型配置
+from model.model import MokioMindConfig  # 模型配置
 from dataset.lm_dataset import DPODataset  # DPO数据集
 from trainer.trainer_utils import (  # 训练工具函数
     get_lr,
@@ -27,6 +28,9 @@ from trainer.trainer_utils import (  # 训练工具函数
     setup_seed,
     init_model,
     SkipBatchSampler,
+    unwrap_model,
+    enable_cuda_fast_mode,
+    build_adamw,
 )
 
 
@@ -50,8 +54,8 @@ def dpo_loss(ref_log_probs, policy_log_probs, mask, beta):
         1e-8
     )  # ！修正：原clamp_min断裂为独立一行，导致NameError
     # 计算ref和policy的序列log概率均值
-    ref_log_probs = (ref_log_probs * mask).sum(dim=1) / seq_lengths.squeeze()
-    policy_log_probs = (policy_log_probs * mask).sum(dim=1) / seq_lengths.squeeze()
+    ref_log_probs = (ref_log_probs * mask).sum(dim=1) / seq_lengths.squeeze(-1)
+    policy_log_probs = (policy_log_probs * mask).sum(dim=1) / seq_lengths.squeeze(-1)
 
     # 分别获取chosen和rejected的ref和policy的log概率
     batch_size = ref_log_probs.shape[0]
@@ -73,18 +77,21 @@ def train_epoch(
     epoch, loader, iters, ref_model, lm_config, start_step=0, wandb=None, beta=0.1
 ):
     start_time = time.time()
+    effective_iters = min(iters, args.max_steps) if args.max_steps > 0 else iters
     for step, batch in enumerate(loader, start=start_step + 1):
-        x_chosen = batch["x_chosen"].to(args.device)
-        x_rejected = batch["x_rejected"].to(args.device)
-        y_chosen = batch["y_chosen"].to(args.device)
-        y_rejected = batch["y_rejected"].to(args.device)
-        mask_chosen = batch["mask_chosen"].to(args.device)
-        mask_rejected = batch["mask_rejected"].to(args.device)
+        if args.max_steps > 0 and step > args.max_steps:
+            break
+        x_chosen = batch["x_chosen"].to(args.device, non_blocking=True)
+        x_rejected = batch["x_rejected"].to(args.device, non_blocking=True)
+        y_chosen = batch["y_chosen"].to(args.device, non_blocking=True)
+        y_rejected = batch["y_rejected"].to(args.device, non_blocking=True)
+        mask_chosen = batch["mask_chosen"].to(args.device, non_blocking=True)
+        mask_rejected = batch["mask_rejected"].to(args.device, non_blocking=True)
         attention_mask_chosen = batch["attention_mask_chosen"].to(
-            args.device
+            args.device, non_blocking=True
         )  # ！修正：加入attention_mask
         attention_mask_rejected = batch["attention_mask_rejected"].to(
-            args.device
+            args.device, non_blocking=True
         )  # ！修正：加入attention_mask
 
         x = torch.cat([x_chosen, x_rejected], dim=0)
@@ -95,7 +102,11 @@ def train_epoch(
         )  # ！修正：合并attention_mask
 
         # 📚 学习率调度
-        lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate)
+        lr = get_lr(
+            epoch * effective_iters + step,
+            args.epochs * effective_iters,
+            args.learning_rate,
+        )
         for param_group in optimizer.param_groups:
             param_group["lr"] = lr
 
@@ -127,7 +138,8 @@ def train_epoch(
         # 📚 反向传播
         scaler.scale(loss).backward()
 
-        if step % args.accumulation_steps == 0:
+        is_last_step = step == effective_iters
+        if step % args.accumulation_steps == 0 or is_last_step:
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
             scaler.step(optimizer)
@@ -135,14 +147,15 @@ def train_epoch(
             optimizer.zero_grad(set_to_none=True)
 
         # 📚 训练日志
-        if step % args.log_interval == 0 or step == iters:
+        if step % args.log_interval == 0 or is_last_step:
             spend_time = time.time() - start_time
             current_loss = loss.item() * args.accumulation_steps
             current_lr = optimizer.param_groups[-1]["lr"]
-            eta_min = spend_time / (step + 1) * iters // 60 - spend_time // 60
+            done_steps = max(1, step - start_step)
+            eta_min = spend_time / done_steps * max(0, effective_iters - step) // 60
 
             Logger(
-                f"Epoch:[{epoch + 1}/{args.epochs}]({step}/{iters}) loss:{current_loss:.6f} lr:{current_lr:.12f} epoch_Time:{eta_min}min:"
+                f"Epoch:[{epoch + 1}/{args.epochs}]({step}/{effective_iters}) loss:{current_loss:.6f} lr:{current_lr:.12f} epoch_Time:{eta_min}min:"
             )
 
             if wandb:
@@ -151,16 +164,18 @@ def train_epoch(
                 )
 
         # 📚 模型保存
-        if (step % args.save_interval == 0 or step == iters) and is_main_process():
+        if (step % args.save_interval == 0 or is_last_step) and is_main_process():
             model.eval()
             moe_suffix = "_moe" if lm_config.use_moe else ""
-            ckp = f"{args.save_dir}/{args.save_weight}_{lm_config.hidden_size}{moe_suffix}.pth"
-            if isinstance(model, torch.nn.parallel.DistributedDataParallel):
-                state_dict = model.module.state_dict()
-            else:
-                state_dict = model.state_dict()
-            state_dict = {k: v.half() for k, v in state_dict.items()}  # 半精度保存
-            torch.save(state_dict, ckp)
+            ckp = os.path.join(
+                args.save_dir,
+                f"{args.save_weight}_{lm_config.hidden_size}{moe_suffix}.pth",
+            )
+            state_dict = unwrap_model(model).state_dict()
+            state_dict = {k: v.half().cpu() for k, v in state_dict.items()}  # 半精度保存
+            ckp_tmp = ckp + ".tmp"
+            torch.save(state_dict, ckp_tmp)
+            os.replace(ckp_tmp, ckp)
             lm_checkpoint(
                 lm_config,
                 weight=args.save_weight,
@@ -170,7 +185,7 @@ def train_epoch(
                 epoch=epoch,
                 step=step,
                 wandb=wandb,
-                save_dir="../checkpoints",
+                save_dir=args.checkpoint_dir,
             )
             model.train()
 
@@ -193,7 +208,24 @@ if __name__ == "__main__":
     )
 
     # ========== 基础训练参数 ==========
-    parser.add_argument("--save_dir", type=str, default="../out", help="模型保存目录")
+    parser.add_argument(
+        "--save_dir",
+        type=str,
+        default=os.path.join(PROJECT_ROOT, "out"),
+        help="模型保存目录",
+    )
+    parser.add_argument(
+        "--from_dir",
+        type=str,
+        default=None,
+        help="读取初始权重的目录（默认与 save_dir 相同）",
+    )
+    parser.add_argument(
+        "--checkpoint_dir",
+        type=str,
+        default=os.path.join(PROJECT_ROOT, "checkpoints"),
+        help="断点续训检查点保存目录",
+    )
     parser.add_argument(
         "--save_weight", default="dpo", type=str, help="保存权重的前缀名"
     )
@@ -231,6 +263,12 @@ if __name__ == "__main__":
     parser.add_argument("--grad_clip", type=float, default=1.0, help="梯度裁剪阈值")
     parser.add_argument("--log_interval", type=int, default=100, help="日志打印间隔")
     parser.add_argument("--save_interval", type=int, default=100, help="模型保存间隔")
+    parser.add_argument(
+        "--max_steps",
+        type=int,
+        default=-1,
+        help="每个epoch最多训练步数，<=0 表示跑完整轮",
+    )
 
     # ========== 模型架构参数 ==========
     parser.add_argument("--hidden_size", default=512, type=int, help="隐藏层维度")
@@ -250,7 +288,10 @@ if __name__ == "__main__":
     # 📚 DPO数据格式知识点
     # 数据包含chosen（偏好）和rejected（不偏好）回答配对
     parser.add_argument(
-        "--data_path", type=str, default="../dataset/dpo.jsonl", help="DPO训练数据路径"
+        "--data_path",
+        type=str,
+        default=os.path.join(PROJECT_ROOT, "dataset", "dpo.jsonl"),
+        help="DPO训练数据路径",
     )
 
     # 📚 DPO权重继承知识点
@@ -280,24 +321,34 @@ if __name__ == "__main__":
     parser.add_argument(
         "--wandb_project", type=str, default="MokioMind-DPO", help="wandb项目名"
     )
+    parser.add_argument(
+        "--compile",
+        action="store_true",
+        help="开启 torch.compile 算子融合加速（A100/L4 上提速明显）",
+    )
 
     args = parser.parse_args()
+    from_dir = args.from_dir or args.save_dir
 
     # ========== 1. 初始化环境和随机种子 ==========
     local_rank = init_distributed_mode()
     if dist.is_initialized():
         args.device = f"cuda:{local_rank}"
     setup_seed(42 + (dist.get_rank() if dist.is_initialized() else 0))
+    enable_cuda_fast_mode()
 
     # ========== 2. 配置目录、模型参数、检查ckp ==========
     os.makedirs(args.save_dir, exist_ok=True)
+    os.makedirs(args.checkpoint_dir, exist_ok=True)
     lm_config = MokioMindConfig(
         hidden_size=args.hidden_size,
         num_hidden_layers=args.num_hidden_layers,
         use_moe=bool(args.use_moe),
     )
     ckp_data = (
-        lm_checkpoint(lm_config, weight=args.save_weight, save_dir="../checkpoints")
+        lm_checkpoint(
+            lm_config, weight=args.save_weight, save_dir=args.checkpoint_dir
+        )
         if args.from_resume == 1
         else None
     )
@@ -325,14 +376,18 @@ if __name__ == "__main__":
     # 📚 DPO双模型架构
     # 策略模型：需要优化的模型
     # 参考模型：冻结的baseline模型
-    model, tokenizer = init_model(lm_config, args.from_weight, device=args.device)
+    model, tokenizer = init_model(
+        lm_config, args.from_weight, save_dir=from_dir, device=args.device
+    )
     Logger(
         f"策略模型总参数量：{sum(p.numel() for p in model.parameters()) / 1e6:.3f} M"
     )
 
     # 📚 参考模型初始化
     # 参考模型与策略模型初始权重相同，但完全冻结
-    ref_model, _ = init_model(lm_config, args.from_weight, device=args.device)
+    ref_model, _ = init_model(
+        lm_config, args.from_weight, save_dir=from_dir, device=args.device
+    )
     ref_model.eval()  # 设为评估模式
     ref_model.requires_grad_(False)  # 冻结所有参数
     Logger(
@@ -343,7 +398,7 @@ if __name__ == "__main__":
     train_ds = DPODataset(args.data_path, tokenizer, max_length=args.max_seq_len)
     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
     scaler = torch.cuda.amp.GradScaler(enabled=(args.dtype == "float16"))
-    optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
+    optimizer = build_adamw(model.parameters(), args.learning_rate, args.device)
 
     # ========== 6. 从ckp恢复状态 ==========
     start_epoch, start_step = 0, 0
@@ -354,10 +409,23 @@ if __name__ == "__main__":
         start_epoch = ckp_data["epoch"]
         start_step = ckp_data.get("step", 0)
 
+    if args.compile and hasattr(torch, "compile"):
+        Logger("启用 torch.compile 加速...")
+        model = torch.compile(model)
+        ref_model = torch.compile(ref_model)
+
     # ========== 7. DDP包装模型 ==========
     if dist.is_initialized():
         model._ddp_params_and_buffers_to_ignore = {"freqs_cos", "freqs_sin"}
         model = DistributedDataParallel(model, device_ids=[local_rank])
+
+    loader_kwargs = {
+        "num_workers": args.num_workers,
+        "pin_memory": True,
+        "persistent_workers": args.num_workers > 0,
+    }
+    if args.num_workers > 0:
+        loader_kwargs["prefetch_factor"] = 4
 
     # ========== 8. 开始训练 ==========
     for epoch in range(start_epoch, args.epochs):
@@ -369,8 +437,7 @@ if __name__ == "__main__":
             loader = DataLoader(
                 train_ds,
                 batch_sampler=batch_sampler,
-                num_workers=args.num_workers,
-                pin_memory=True,
+                **loader_kwargs,
             )
             Logger(
                 f"Epoch [{epoch + 1}/{args.epochs}]: 跳过前{start_step}个step，从step {start_step + 1}开始"
@@ -391,8 +458,7 @@ if __name__ == "__main__":
                 batch_size=args.batch_size,
                 shuffle=(train_sampler is None),
                 sampler=train_sampler,
-                num_workers=args.num_workers,
-                pin_memory=True,
+                **loader_kwargs,
             )
             train_epoch(
                 epoch, loader, len(loader), ref_model, lm_config, 0, wandb, args.beta

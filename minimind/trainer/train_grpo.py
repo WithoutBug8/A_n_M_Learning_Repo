@@ -6,6 +6,7 @@ import argparse
 import warnings
 import torch
 import torch.distributed as dist
+from contextlib import nullcontext
 from torch import optim
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
@@ -13,9 +14,10 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 from transformers import AutoTokenizer, AutoModel
 
 __package__ = "trainer"
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.append(PROJECT_ROOT)
 
-from model.MokioModel import MokioMindConfig
+from model.model import MokioMindConfig
 from dataset.lm_dataset import RLAIFDataset
 from trainer.trainer_utils import (
     Logger,
@@ -25,6 +27,8 @@ from trainer.trainer_utils import (
     setup_seed,
     SkipBatchSampler,
     init_model,
+    enable_cuda_fast_mode,
+    build_adamw,
 )
 
 warnings.filterwarnings("ignore")
@@ -114,7 +118,11 @@ def grpo_train_epoch(
     start_step=0,
     wandb=None,
 ):
+    effective_iters = min(iters, args.max_steps) if args.max_steps > 0 else iters
     for step, batch in enumerate(loader, start=start_step + 1):
+        if args.max_steps > 0 and step > args.max_steps:
+            break
+
         prompts = batch["prompt"]
 
         prompt_inputs = tokenizer(
@@ -153,11 +161,15 @@ def grpo_train_epoch(
             input_ids = (
                 input_ids.detach().clone() if input_ids.is_inference() else input_ids
             )
-            logits = mdl(input_ids=input_ids, logits_to_keep=n_keep + 1).logits[
-                :, :-1, :
-            ]
+            attn_mask = (input_ids != tokenizer.pad_token_id).long()
+            with autocast_ctx:
+                logits = mdl(
+                    input_ids=input_ids,
+                    attention_mask=attn_mask,
+                    logits_to_keep=n_keep + 1,
+                ).logits[:, :-1, :]
             per_token_logps = []
-            for logits_row, ids_row in zip(logits, input_ids[:, -n_keep:]):
+            for logits_row, ids_row in zip(logits.float(), input_ids[:, -n_keep:]):
                 ids_row = (
                     ids_row.detach().clone() if ids_row.is_inference() else ids_row
                 )
@@ -203,25 +215,27 @@ def grpo_train_epoch(
         )
 
         loss = (
-            (per_token_loss * completion_mask).sum(dim=1) / completion_mask.sum(dim=1)
+            (per_token_loss * completion_mask).sum(dim=1)
+            / completion_mask.sum(dim=1).clamp_min(1)
         ).mean() / args.accumulation_steps
         loss.backward()
 
-        if step % args.accumulation_steps == 0:
+        is_last_step = step == effective_iters
+        if step % args.accumulation_steps == 0 or is_last_step:
             if args.grad_clip > 0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
             optimizer.step()
             scheduler.step()
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
 
-        if step % args.log_interval == 0 or step == iters:
-            policy_loss_val = loss.item()
+        if step % args.log_interval == 0 or is_last_step:
+            policy_loss_val = loss.item() * args.accumulation_steps
             avg_reward_val = rewards.mean().item()
             avg_len_val = completion_mask.sum(dim=1).float().mean().item()
             current_lr = optimizer.param_groups[0]["lr"]
 
             Logger(
-                f"Epoch: {epoch + 1}, Step: {step}/{iters}, "
+                f"Epoch: {epoch + 1}, Step: {step}/{effective_iters}, "
                 f"Actor Loss: {policy_loss_val:.6f}, Reward: {avg_reward_val:.6f}, "
                 f"Avg Response Len: {avg_len_val:.2f}, LR: {current_lr:.2e}"
             )
@@ -237,16 +251,21 @@ def grpo_train_epoch(
                     }
                 )
 
-        if (step % args.save_interval == 0 or step == iters) and is_main_process():
+        if (step % args.save_interval == 0 or is_last_step) and is_main_process():
             model.eval()
             moe_suffix = "_moe" if lm_config.use_moe else ""
-            ckp = f"{args.save_dir}/{args.save_weight}_{lm_config.hidden_size}{moe_suffix}.pth"
+            ckp = os.path.join(
+                args.save_dir,
+                f"{args.save_weight}_{lm_config.hidden_size}{moe_suffix}.pth",
+            )
             state_dict = (
                 model.module.state_dict()
                 if isinstance(model, DistributedDataParallel)
                 else model.state_dict()
             )
-            torch.save({k: v.half() for k, v in state_dict.items()}, ckp)
+            ckp_tmp = ckp + ".tmp"
+            torch.save({k: v.half().cpu() for k, v in state_dict.items()}, ckp_tmp)
+            os.replace(ckp_tmp, ckp)
             lm_checkpoint(
                 lm_config,
                 weight=args.save_weight,
@@ -255,7 +274,7 @@ def grpo_train_epoch(
                 epoch=epoch,
                 step=step,
                 wandb=wandb,
-                save_dir="../checkpoints",
+                save_dir=args.checkpoint_dir,
                 scheduler=scheduler,
             )
             model.train()
@@ -279,7 +298,30 @@ if __name__ == "__main__":
         description="MokioMind GRPO (Group Relative Policy Optimization)"
     )
 
-    parser.add_argument("--save_dir", type=str, default="../out", help="模型保存目录")
+    parser.add_argument(
+        "--save_dir",
+        type=str,
+        default=os.path.join(PROJECT_ROOT, "out"),
+        help="模型保存目录",
+    )
+    parser.add_argument(
+        "--from_dir",
+        type=str,
+        default=None,
+        help="读取初始权重的目录（默认与 save_dir 相同）",
+    )
+    parser.add_argument(
+        "--checkpoint_dir",
+        type=str,
+        default=os.path.join(PROJECT_ROOT, "checkpoints"),
+        help="断点续训检查点保存目录",
+    )
+    parser.add_argument(
+        "--from_weight",
+        type=str,
+        default=None,
+        help="显式指定基础权重前缀（不填则自动：reasoning=1 用 reason，否则用 full_sft）",
+    )
     parser.add_argument(
         "--save_weight", default="grpo", type=str, help="保存权重的前缀名"
     )
@@ -302,6 +344,12 @@ if __name__ == "__main__":
     parser.add_argument("--grad_clip", type=float, default=1.0, help="梯度裁剪阈值")
     parser.add_argument("--log_interval", type=int, default=1, help="日志打印间隔")
     parser.add_argument("--save_interval", type=int, default=10, help="模型保存间隔")
+    parser.add_argument(
+        "--max_steps",
+        type=int,
+        default=-1,
+        help="每个epoch最多训练步数，<=0 表示跑完整轮",
+    )
 
     parser.add_argument("--hidden_size", default=512, type=int, help="隐藏层维度")
     parser.add_argument("--num_hidden_layers", default=8, type=int, help="隐藏层数量")
@@ -319,7 +367,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--data_path",
         type=str,
-        default="../dataset/rlaif-mini.jsonl",
+        default=os.path.join(PROJECT_ROOT, "dataset", "rlaif-mini.jsonl"),
         help="RLAIF数据路径",
     )
     parser.add_argument(
@@ -336,8 +384,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--reward_model_path",
         type=str,
-        default="../../internlm2-1_8b-reward",
-        help="Reward模型路径",
+        default="internlm/internlm2-1_8b-reward",
+        help="Reward模型路径（本地路径或 HuggingFace 模型 ID）",
     )
     parser.add_argument(
         "--from_resume",
@@ -352,13 +400,16 @@ if __name__ == "__main__":
         "--wandb_project", type=str, default="MokioMind-GRPO", help="wandb项目名"
     )
     args = parser.parse_args()
+    from_dir = args.from_dir or args.save_dir
 
     local_rank = init_distributed_mode()
     if dist.is_initialized():
         args.device = f"cuda:{local_rank}"
     setup_seed(42 + (dist.get_rank() if dist.is_initialized() else 0))
+    enable_cuda_fast_mode()
 
     os.makedirs(args.save_dir, exist_ok=True)
+    os.makedirs(args.checkpoint_dir, exist_ok=True)
     lm_config = MokioMindConfig(
         hidden_size=args.hidden_size,
         num_hidden_layers=args.num_hidden_layers,
@@ -366,9 +417,17 @@ if __name__ == "__main__":
         use_moe=bool(args.use_moe),
     )
     ckp_data = (
-        lm_checkpoint(lm_config, weight=args.save_weight, save_dir="../checkpoints")
+        lm_checkpoint(
+            lm_config, weight=args.save_weight, save_dir=args.checkpoint_dir
+        )
         if args.from_resume == 1
         else None
+    )
+
+    device_type = "cuda" if "cuda" in args.device else "cpu"
+    dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
+    autocast_ctx = (
+        nullcontext() if device_type == "cpu" else torch.cuda.amp.autocast(dtype=dtype)
     )
 
     wandb = None
@@ -382,13 +441,18 @@ if __name__ == "__main__":
             project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume
         )
 
-    base_weight = "reason" if args.reasoning == 1 else "full_sft"
+    base_weight = args.from_weight or ("reason" if args.reasoning == 1 else "full_sft")
 
-    model, tokenizer = init_model(lm_config, base_weight, device=args.device)
+    model, tokenizer = init_model(
+        lm_config, base_weight, save_dir=from_dir, device=args.device
+    )
+    tokenizer.padding_side = "left"  # batch generate 必须左填充，防止 padding 插在生成内容前面
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    ref_model, _ = init_model(lm_config, base_weight, device=args.device)
+    ref_model, _ = init_model(
+        lm_config, base_weight, save_dir=from_dir, device=args.device
+    )
     ref_model = ref_model.eval().requires_grad_(False)
 
     reward_model = AutoModel.from_pretrained(
@@ -403,7 +467,7 @@ if __name__ == "__main__":
         args.data_path, tokenizer, max_length=lm_config.max_position_embeddings
     )
     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
-    optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate)
+    optimizer = build_adamw(model.parameters(), args.learning_rate, args.device)
 
     loader_for_count = DataLoader(
         train_ds, batch_size=args.batch_size, sampler=train_sampler

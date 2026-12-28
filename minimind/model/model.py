@@ -263,19 +263,35 @@ class Attention(nn.Module):
             repeat_kv(xv, self.n_rep).transpose(1, 2),
         )
 
-        if (
-            self.flash
-            and (seq_len > 1)
-            and (past_key_value is None)
-            and (attention_mask is None or torch.all(attention_mask == 1))
-        ):
-            output = F.scaled_dot_product_attention(
-                xq,
-                xk,
-                xv,
-                dropout_p=self.dropout if self.training else 0.0,
-                is_causal=True,
-            )
+        if self.flash and (seq_len > 1) and (past_key_value is None):
+            if attention_mask is None:
+                output = F.scaled_dot_product_attention(
+                    xq,
+                    xk,
+                    xv,
+                    dropout_p=self.dropout if self.training else 0.0,
+                    is_causal=True,
+                )
+            else:
+                # 在 GPU 上直接构造 4D 因果+Padding 布尔掩码，零 GPU-CPU 同步并走融合 SDPA 内核
+                causal_mask = torch.tril(
+                    torch.ones(
+                        (seq_len, seq_len), device=xq.device, dtype=torch.bool
+                    )
+                )
+                key_mask = attention_mask[:, None, None, :].to(torch.bool)
+                sdpa_mask = causal_mask[None, None, :, :] & key_mask
+                # 防止左填充 PAD 位置整行为 False 导致 softmax 产生 NaN（保持因果可见，且列已被 key_mask 屏蔽，不影响有效 token）
+                empty_rows = ~sdpa_mask.any(dim=-1, keepdim=True)
+                sdpa_mask = sdpa_mask | (empty_rows & causal_mask[None, None, :, :])
+                output = F.scaled_dot_product_attention(
+                    xq,
+                    xk,
+                    xv,
+                    attn_mask=sdpa_mask,
+                    dropout_p=self.dropout if self.training else 0.0,
+                    is_causal=False,
+                )
         else:
             scores = (xq @ xk.transpose(-2, -1)) / math.sqrt(self.head_dim)
             scores[:, :, :, -seq_len:] += torch.triu(

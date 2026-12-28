@@ -25,7 +25,8 @@ import sys
 # __package__: 显式声明当前模块所属的包
 # sys.path.append: 将项目根目录加入模块搜索路径，使得可以导入project内的模块
 __package__ = "trainer"
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.append(PROJECT_ROOT)
 
 import argparse  # 命令行参数解析
 import time  # 时间统计
@@ -38,7 +39,7 @@ from torch.nn.parallel import DistributedDataParallel  # 分布式数据并行
 from torch.utils.data import DataLoader, DistributedSampler  # 数据加载
 
 # MokioMind相关组件
-from model.MokioModel import MokioMindConfig  # 模型配置
+from model.model import MokioMindConfig  # 模型配置
 from dataset.lm_dataset import SFTDataset  # 监督微调数据集
 from model.model_lora import save_lora, apply_lora  # LoRA权重保存和应用
 from trainer.trainer_utils import (  # 训练工具函数
@@ -50,6 +51,8 @@ from trainer.trainer_utils import (  # 训练工具函数
     setup_seed,
     init_model,
     SkipBatchSampler,
+    enable_cuda_fast_mode,
+    build_adamw,
 )
 
 # 忽略警告信息，保持输出清洁
@@ -74,21 +77,29 @@ def train_epoch(epoch, loader, iters, lora_params, start_step=0, wandb=None):
         wandb: 实验跟踪工具
     """
     start_time = time.time()
+    effective_iters = min(iters, args.max_steps) if args.max_steps > 0 else iters
 
     # 📚 enumerate的start参数
     # start=start_step + 1: 从指定步数开始计数，用于断点续训时保持step编号连续
     for step, (input_ids, labels, attention_mask) in enumerate(
         loader, start=start_step + 1
     ):  # ！修正：接收attention_mask
+        if args.max_steps > 0 and step > args.max_steps:
+            break
+
         # 📚 张量设备迁移
         # .to(device): 将CPU上的张量移动到GPU，必须保证数据和模型在同一设备
-        input_ids = input_ids.to(args.device)  # 输入序列
-        labels = labels.to(args.device)  # 目标序列
-        attention_mask = attention_mask.to(args.device)  # ！修正：转移attention_mask
+        input_ids = input_ids.to(args.device, non_blocking=True)  # 输入序列
+        labels = labels.to(args.device, non_blocking=True)  # 目标序列
+        attention_mask = attention_mask.to(args.device, non_blocking=True)  # ！修正：转移attention_mask
 
         # 📚 动态学习率调整
         # 使用余弦退火策略，学习率随训练进度平滑下降
-        lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate)
+        lr = get_lr(
+            epoch * effective_iters + step,
+            args.epochs * effective_iters,
+            args.learning_rate,
+        )
 
         # 📚 优化器参数组
         # optimizer.param_groups: 列表，每个元素是一个参数组字典
@@ -122,7 +133,8 @@ def train_epoch(epoch, loader, iters, lora_params, start_step=0, wandb=None):
 
         # 📚 梯度累积和参数更新
         # 每accumulation_steps步才真正更新一次参数
-        if step % args.accumulation_steps == 0:
+        is_last_step = step == effective_iters
+        if step % args.accumulation_steps == 0 or is_last_step:
             # 📚 梯度反缩放
             # scaler.unscale_(optimizer): 将放大的梯度恢复到真实值
             # 必须在梯度裁剪之前调用
@@ -147,7 +159,7 @@ def train_epoch(epoch, loader, iters, lora_params, start_step=0, wandb=None):
 
         # 📚 训练日志记录
         # 每log_interval步或最后一步打印一次日志
-        if step % args.log_interval == 0 or step == iters:
+        if step % args.log_interval == 0 or is_last_step:
             spend_time = time.time() - start_time
             # 📚 .item()方法
             # 将单元素张量转换为Python标量
@@ -156,15 +168,14 @@ def train_epoch(epoch, loader, iters, lora_params, start_step=0, wandb=None):
             current_lr = optimizer.param_groups[-1]["lr"]  # 获取当前学习率
 
             # 📚 ETA计算（预计剩余时间）
-            # (已用时间 / 已完成步数) * 总步数 = 预计总时间
-            # 预计总时间 - 已用时间 = 预计剩余时间
-            eta_min = spend_time / (step + 1) * iters // 60 - spend_time // 60
+            done_steps = max(1, step - start_step)
+            eta_min = spend_time / done_steps * max(0, effective_iters - step) // 60
 
             # 📚 f-string格式化
             # {var:.6f}: 保留6位小数
             # {var:.12f}: 保留12位小数（学习率通常很小）
             Logger(
-                f"Epoch:[{epoch + 1}/{args.epochs}]({step}/{iters}) loss:{current_loss:.6f} lr:{current_lr:.12f} epoch_Time:{eta_min}min:"
+                f"Epoch:[{epoch + 1}/{args.epochs}]({step}/{effective_iters}) loss:{current_loss:.6f} lr:{current_lr:.12f} epoch_Time:{eta_min}min:"
             )
 
             # 记录到实验跟踪系统
@@ -179,13 +190,15 @@ def train_epoch(epoch, loader, iters, lora_params, start_step=0, wandb=None):
         # 📚 LoRA模型检查点保存
         # 每save_interval步或最后一步保存一次
         # is_main_process(): 只有主进程保存，避免多进程重复写入
-        if (step % args.save_interval == 0 or step == iters) and is_main_process():
+        if (step % args.save_interval == 0 or is_last_step) and is_main_process():
             model.eval()  # 切换到评估模式
 
             # 📚 LoRA权重保存路径
             # 只保存LoRA的A和B矩阵，不保存整个模型
-            lora_save_path = (
-                f"{args.save_dir}/{args.lora_name}_{lm_config.hidden_size}.pth"
+            moe_suffix = "_moe" if lm_config.use_moe else ""
+            lora_save_path = os.path.join(
+                args.save_dir,
+                f"{args.lora_name}_{lm_config.hidden_size}{moe_suffix}.pth",
             )
 
             # 📚 save_lora函数
@@ -205,7 +218,7 @@ def train_epoch(epoch, loader, iters, lora_params, start_step=0, wandb=None):
                 epoch=epoch,
                 step=step,
                 wandb=wandb,
-                save_dir="../checkpoints",
+                save_dir=args.checkpoint_dir,
             )
 
             model.train()  # 恢复训练模式
@@ -221,7 +234,22 @@ if __name__ == "__main__":
     # save_dir: 指定LoRA权重和检查点的保存目录
     # lora_name: LoRA权重的标识符，用于区分不同任务的LoRA适配器
     parser.add_argument(
-        "--save_dir", type=str, default="../out/lora", help="模型保存目录"
+        "--save_dir",
+        type=str,
+        default=os.path.join(PROJECT_ROOT, "out", "lora"),
+        help="LoRA权重保存目录",
+    )
+    parser.add_argument(
+        "--from_dir",
+        type=str,
+        default=os.path.join(PROJECT_ROOT, "out"),
+        help="基础权重（如 full_sft_512.pth）所在目录",
+    )
+    parser.add_argument(
+        "--checkpoint_dir",
+        type=str,
+        default=os.path.join(PROJECT_ROOT, "checkpoints"),
+        help="断点续训检查点保存目录",
     )
     parser.add_argument(
         "--lora_name",
@@ -229,6 +257,7 @@ if __name__ == "__main__":
         default="lora_identity",
         help="LoRA权重名称(如lora_identity/lora_medical等)",
     )
+    parser.add_argument("--lora_rank", type=int, default=8, help="LoRA低秩矩阵秩r")
 
     # 📚 训练超参数
     # epochs: 训练的总轮数，控制模型训练的完整程度
@@ -263,7 +292,13 @@ if __name__ == "__main__":
     # log_interval: 每多少步打印一次训练日志
     # save_interval: 每多少步保存一次模型检查点
     parser.add_argument("--log_interval", type=int, default=10, help="日志打印间隔")
-    parser.add_argument("--save_interval", type=int, default=1, help="模型保存间隔")
+    parser.add_argument("--save_interval", type=int, default=100, help="模型保存间隔")
+    parser.add_argument(
+        "--max_steps",
+        type=int,
+        default=-1,
+        help="每个epoch最多训练步数，<=0 表示跑完整轮",
+    )
 
     # 📚 模型架构参数
     # hidden_size: 模型隐藏层维度，影响模型容量和计算复杂度
@@ -290,7 +325,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--data_path",
         type=str,
-        default="../dataset/lora_identity.jsonl",
+        default=os.path.join(PROJECT_ROOT, "dataset", "lora_identity.jsonl"),
         help="LoRA训练数据路径",
     )
     parser.add_argument(
@@ -332,11 +367,13 @@ if __name__ == "__main__":
     # setup_seed(): 设置随机种子，确保训练的可复现性
     # 不同进程使用不同的种子，避免生成相同的数据
     setup_seed(42 + (dist.get_rank() if dist.is_initialized() else 0))
+    enable_cuda_fast_mode()
 
     # ========== 2. 配置目录、模型参数、检查ckp ==========
     # 📚 创建保存目录
     # os.makedirs: 递归创建目录，如果已存在则忽略
     os.makedirs(args.save_dir, exist_ok=True)
+    os.makedirs(args.checkpoint_dir, exist_ok=True)
 
     # 📚 模型配置初始化
     # MokioMindConfig: 定义模型的超参数，如隐藏维度、层数、是否使用MoE
@@ -350,7 +387,9 @@ if __name__ == "__main__":
     # lm_checkpoint(): 检查是否存在可用的检查点
     # 如果from_resume=1，则尝试加载之前的训练状态
     ckp_data = (
-        lm_checkpoint(lm_config, weight=args.lora_name, save_dir="../checkpoints")
+        lm_checkpoint(
+            lm_config, weight=args.lora_name, save_dir=args.checkpoint_dir
+        )
         if args.from_resume == 1
         else None
     )
@@ -396,12 +435,14 @@ if __name__ == "__main__":
     # 📚 模型初始化
     # init_model(): 加载预训练模型和tokenizer
     # from_weight指定基础权重文件
-    model, tokenizer = init_model(lm_config, args.from_weight, device=args.device)
+    model, tokenizer = init_model(
+        lm_config, args.from_weight, save_dir=args.from_dir, device=args.device
+    )
 
     # 📚 应用LoRA适配器
     # apply_lora(): 在模型中注入LoRA参数
     # 为指定的层添加A和B矩阵
-    apply_lora(model)
+    apply_lora(model, rank=args.lora_rank)
 
     # 📚 参数统计
     # 计算总参数量和LoRA参数量
@@ -444,7 +485,7 @@ if __name__ == "__main__":
     # 📚 优化器配置
     # AdamW: 常用的优化器，带有权重衰减
     # 只优化LoRA参数，原始参数保持冻结
-    optimizer = optim.AdamW(lora_params, lr=args.learning_rate)
+    optimizer = build_adamw(lora_params, args.learning_rate, args.device)
 
     # ========== 7. 从ckp恢复状态 ==========
     # 📚 训练状态恢复

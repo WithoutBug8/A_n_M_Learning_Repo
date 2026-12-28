@@ -3,7 +3,8 @@ import sys
 
 # 📚 Python模块系统
 __package__ = "trainer"
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.append(PROJECT_ROOT)
 
 import argparse  # 命令行参数解析
 import re  # 正则表达式，用于奖励计算
@@ -19,7 +20,7 @@ from torch.utils.data import DataLoader, DistributedSampler  # 数据加载
 from torch.nn.utils import clip_grad_norm_  # 梯度裁剪
 from torch.optim.lr_scheduler import CosineAnnealingLR  # 余弦退火学习率调度
 from transformers import AutoModel  # HuggingFace模型加载
-from model.MokioModel import MokioMindConfig, MokioMindForCausalLM  # MiniMind模型
+from model.model import MokioMindConfig, MokioMindForCausalLM  # MiniMind模型
 from dataset.lm_dataset import RLAIFDataset  # RL数据集
 from trainer.trainer_utils import (  # 训练工具函数
     Logger,
@@ -29,6 +30,8 @@ from trainer.trainer_utils import (  # 训练工具函数
     setup_seed,
     SkipBatchSampler,
     init_model,
+    enable_cuda_fast_mode,
+    build_adamw,
 )
 
 warnings.filterwarnings("ignore")
@@ -45,7 +48,8 @@ class CriticModel(MokioMindForCausalLM):
         outputs = self.model(
             input_ids=input_ids, attention_mask=attention_mask, **kwargs
         )
-        hidden_states = self.model.norm(outputs[0])
+        # MokioMindModel.forward 内部已经做过 self.norm，这里直接取 outputs[0]
+        hidden_states = outputs[0]
 
         values = self.value_head(hidden_states).squeeze(-1)
         return values
@@ -149,10 +153,14 @@ def ppo_train_epoch(
     # 切换actor和critic模型到训练模式
     actor_model.train()
     critic_model.train()
+    effective_iters = min(iters, args.max_steps) if args.max_steps > 0 else iters
 
     for step, batch in enumerate(loader, start=start_step + 1):
+        if args.max_steps > 0 and step > args.max_steps:
+            break
+
         prompts = batch["prompt"]
-        # 编码输入
+        # 编码输入（左侧 padding，便于 batch generate）
         enc = tokenizer(
             prompts,
             return_tensors="pt",
@@ -160,8 +168,8 @@ def ppo_train_epoch(
             truncation=True,
             max_length=args.max_seq_len,
         ).to(args.device)
-        # 计算每个prompt的长度（用于后续处理）
-        prompt_lengths = enc.attention_mask.sum(dim=1)
+        # 左侧 padding 下，所有样本的生成部分都从 enc.input_ids.shape[1] 开始
+        prompt_pad_len = enc.input_ids.shape[1]
 
         with torch.no_grad():
             model_for_gen = (
@@ -176,13 +184,13 @@ def ppo_train_epoch(
                 max_new_tokens=args.max_gen_len,
                 do_sample=True,
                 temperature=0.8,
-                pad_token_id=tokenizer.eos_token_id,
+                pad_token_id=tokenizer.pad_token_id,
                 eos_token_id=tokenizer.eos_token_id,
             )
 
-        # 解码生成的响应
+        # 解码生成的响应（严格从 prompt_pad_len 处切片，避免把左填充后的 prompt 切进来）
         responses_text = [
-            tokenizer.decode(gen_out[i, prompt_lengths[i] :], skip_special_tokens=True)
+            tokenizer.decode(gen_out[i, prompt_pad_len:], skip_special_tokens=True)
             for i in range(len(prompts))
         ]
 
@@ -193,93 +201,98 @@ def ppo_train_epoch(
 
         # 创建一个mask，用于标记哪些位置上是有效token
         full_mask = (gen_out != tokenizer.pad_token_id).long()
-        # critic模型进行价值估计
-        value_seq = critic_model(input_ids=gen_out, attention_mask=full_mask)
-        # 拿到最后一个非pad位置的索引
-        last_indices = full_mask.sum(dim=1) - 1
-        # 获取每条序列最后token的value
-        values = value_seq[torch.arange(len(last_indices)), last_indices]
-        # advantage=reward-估计的value
-        advantages = rewards - values.detach()  # [B]
+        # 左侧 padding 时不能用 sum - 1，需要找最后一个非 pad token 的真实索引
+        last_indices = (
+            full_mask.size(1) - 1 - full_mask.flip(dims=[1]).argmax(dim=1)
+        )
 
-        # 计算actor log，表示actor对这个答案的“信心”
-        # 先生成logits
-        logits = actor_model(
-            input_ids=gen_out, attention_mask=full_mask
-        ).logits  # [B, L, V]
-        # label是生成的token序列，去掉第一个token（因为logits是预测下一个token的概率）
-        labels = gen_out[:, 1:].clone()
-        # 使用log_softmax计算log概率
-        logp_tokens = (
-            F.log_softmax(logits[:, :-1, :], dim=-1)
-            .gather(2, labels.unsqueeze(-1))
-            .squeeze(-1)
-        )  # [B, L-1]
-        seq_len = gen_out.size(1) - 1
-        # 只关心response部分的概率，所以要把prompts部分的mask掉
-        resp_mask = torch.arange(seq_len, device=gen_out.device).unsqueeze(
-            0
-        ) >= prompt_lengths.unsqueeze(1)
+        with autocast_ctx:
+            # critic模型进行价值估计
+            value_seq = critic_model(input_ids=gen_out, attention_mask=full_mask)
+            # 获取每条序列最后有效token的value
+            values = value_seq[
+                torch.arange(len(last_indices), device=gen_out.device), last_indices
+            ]
+            # advantage = reward - 估计的value
+            advantages = rewards - values.detach()  # [B]
 
-        final_mask = resp_mask & (~labels.eq(tokenizer.pad_token_id))
-        # 把所有response部分的log概率加起来，得到每条序列的总log概率
-        actor_logp = (logp_tokens * final_mask).sum(dim=1)
-
-        # 计算old和ref log的概率
-        # old用于防止策略更新过大，ref用于计算KL惩罚，防止模型忘本
-        with torch.no_grad():
-            old_logits = old_actor_model(
+            # 计算actor log，表示actor对这个答案的“信心”
+            logits = actor_model(
                 input_ids=gen_out, attention_mask=full_mask
-            ).logits  # [B, P+R, V]
-            old_logp_tokens = (
-                F.log_softmax(old_logits[:, :-1], dim=-1)
+            ).logits  # [B, L, V]
+            labels = gen_out[:, 1:].clone()
+            logp_tokens = (
+                F.log_softmax(logits[:, :-1, :].float(), dim=-1)
                 .gather(2, labels.unsqueeze(-1))
                 .squeeze(-1)
-            )  # [B, P+R-1]
-            old_logp = (old_logp_tokens * final_mask).sum(dim=1)  # [B]
+            )  # [B, L-1]
+            seq_len = gen_out.size(1) - 1
+            # labels 错位 1 格，因此 response 的第一个 token 在 labels 中的索引为 prompt_pad_len - 1
+            resp_mask = torch.arange(seq_len, device=gen_out.device).unsqueeze(0) >= (
+                prompt_pad_len - 1
+            )
 
-            ref_logits = ref_model(
-                input_ids=gen_out, attention_mask=full_mask
-            ).logits  # [B, P+R, V]
-            ref_logp_tokens = (
-                F.log_softmax(ref_logits[:, :-1], dim=-1)
-                .gather(2, labels.unsqueeze(-1))
-                .squeeze(-1)
-            )  # [B, P+R-1]
-            ref_logp = (ref_logp_tokens * final_mask).sum(dim=1)  # [B]
+            final_mask = resp_mask & (~labels.eq(tokenizer.pad_token_id))
+            actor_logp = (logp_tokens * final_mask).sum(dim=1)
 
-        # 计算KL散度和ratio
-        kl = (actor_logp - old_logp).mean()
-        kl_ref = (actor_logp - ref_logp).mean()
-        ratio = torch.exp(actor_logp - old_logp)  # [B]
+            # 计算old和ref log的概率
+            with torch.no_grad():
+                old_logits = old_actor_model(
+                    input_ids=gen_out, attention_mask=full_mask
+                ).logits  # [B, P+R, V]
+                old_logp_tokens = (
+                    F.log_softmax(old_logits[:, :-1].float(), dim=-1)
+                    .gather(2, labels.unsqueeze(-1))
+                    .squeeze(-1)
+                )  # [B, P+R-1]
+                old_logp = (old_logp_tokens * final_mask).sum(dim=1)  # [B]
 
-        # PPO裁剪损失
-        surr1 = ratio * advantages  # [B]
-        surr2 = (
-            torch.clamp(ratio, 1.0 - args.clip_epsilon, 1.0 + args.clip_epsilon)
-            * advantages
-        )  # [B]
-        policy_loss = -torch.min(surr1, surr2).mean()
+                ref_logits = ref_model(
+                    input_ids=gen_out, attention_mask=full_mask
+                ).logits  # [B, P+R, V]
+                ref_logp_tokens = (
+                    F.log_softmax(ref_logits[:, :-1].float(), dim=-1)
+                    .gather(2, labels.unsqueeze(-1))
+                    .squeeze(-1)
+                )  # [B, P+R-1]
+                ref_logp = (ref_logp_tokens * final_mask).sum(dim=1)  # [B]
 
-        # 价值函数损失
-        value_loss = F.mse_loss(values, rewards)
-        # 总损失
-        loss = policy_loss + args.vf_coef * value_loss + args.kl_coef * kl_ref  # scalar
+            # 计算KL散度和ratio
+            kl = (actor_logp - old_logp).mean()
+            kl_ref = (actor_logp - ref_logp).mean()
+            ratio = torch.exp(actor_logp - old_logp)  # [B]
+
+            # PPO裁剪损失
+            surr1 = ratio * advantages  # [B]
+            surr2 = (
+                torch.clamp(ratio, 1.0 - args.clip_epsilon, 1.0 + args.clip_epsilon)
+                * advantages
+            )  # [B]
+            policy_loss = -torch.min(surr1, surr2).mean()
+
+            # 价值函数损失
+            value_loss = F.mse_loss(values.float(), rewards.float())
+            # 总损失
+            loss = (
+                policy_loss + args.vf_coef * value_loss + args.kl_coef * kl_ref
+            ) / args.accumulation_steps  # scalar
+
         loss.backward()
 
         # 更新参数
-        if step % args.accumulation_steps == 0:
+        is_last_step = step == effective_iters
+        if step % args.accumulation_steps == 0 or is_last_step:
             clip_grad_norm_(actor_model.parameters(), args.grad_clip)
             clip_grad_norm_(critic_model.parameters(), args.grad_clip)
             actor_optimizer.step()
             critic_optimizer.step()
             actor_scheduler.step()
             critic_scheduler.step()
-            actor_optimizer.zero_grad()
-            critic_optimizer.zero_grad()
+            actor_optimizer.zero_grad(set_to_none=True)
+            critic_optimizer.zero_grad(set_to_none=True)
 
         # 📚 日志记录
-        if is_main_process() and (step % args.log_interval == 0 or step == iters):
+        if is_main_process() and (step % args.log_interval == 0 or is_last_step):
             response_ids = gen_out[:, enc.input_ids.shape[1] :]
             is_eos = response_ids == tokenizer.eos_token_id
             eos_indices = torch.argmax(is_eos.int(), dim=1)
@@ -314,7 +327,7 @@ def ppo_train_epoch(
                 )
 
             Logger(
-                f"Epoch: {epoch + 1}, Step: {step}/{iters}, "
+                f"Epoch: {epoch + 1}, Step: {step}/{effective_iters}, "
                 f"Actor Loss: {actor_loss_val:.6f}, Critic Loss: {critic_loss_val:.6f}, "
                 f"Reward: {reward_val:.6f}, KL: {kl_val:.6f}, KL_ref: {kl_ref_val:.6f}, "
                 f"Avg Response Len: {avg_len_val:.2f}, Actor LR: {actor_lr:.2e}, Critic LR: {critic_lr:.2e}"
@@ -333,16 +346,21 @@ def ppo_train_epoch(
             old_actor_model.to(args.device)
 
         # 📚 模型保存
-        if (step % args.save_interval == 0 or step == iters) and is_main_process():
+        if (step % args.save_interval == 0 or is_last_step) and is_main_process():
             actor_model.eval()
             moe_suffix = "_moe" if lm_config.use_moe else ""
-            ckp = f"{args.save_dir}/{args.save_weight}_{lm_config.hidden_size}{moe_suffix}.pth"
+            ckp = os.path.join(
+                args.save_dir,
+                f"{args.save_weight}_{lm_config.hidden_size}{moe_suffix}.pth",
+            )
             actor_state = (
                 actor_model.module.state_dict()
                 if isinstance(actor_model, DistributedDataParallel)
                 else actor_model.state_dict()
             )
-            torch.save({k: v.half() for k, v in actor_state.items()}, ckp)
+            ckp_tmp = ckp + ".tmp"
+            torch.save({k: v.half().cpu() for k, v in actor_state.items()}, ckp_tmp)
+            os.replace(ckp_tmp, ckp)
 
             # 使用 lm_checkpoint 保存完整状态（包括 critic）
             lm_checkpoint(
@@ -353,7 +371,7 @@ def ppo_train_epoch(
                 epoch=epoch,
                 step=step,
                 wandb=wandb,
-                save_dir="../checkpoints",
+                save_dir=args.checkpoint_dir,
                 scheduler=actor_scheduler,
                 critic_model=critic_model,
                 critic_optimizer=critic_optimizer,
@@ -380,7 +398,30 @@ if __name__ == "__main__":
     )
 
     # ========== 基础训练参数 ==========
-    parser.add_argument("--save_dir", type=str, default="../out", help="模型保存目录")
+    parser.add_argument(
+        "--save_dir",
+        type=str,
+        default=os.path.join(PROJECT_ROOT, "out"),
+        help="模型保存目录",
+    )
+    parser.add_argument(
+        "--from_dir",
+        type=str,
+        default=None,
+        help="读取初始权重的目录（默认与 save_dir 相同）",
+    )
+    parser.add_argument(
+        "--checkpoint_dir",
+        type=str,
+        default=os.path.join(PROJECT_ROOT, "checkpoints"),
+        help="断点续训检查点保存目录",
+    )
+    parser.add_argument(
+        "--from_weight",
+        type=str,
+        default=None,
+        help="显式指定基础权重前缀（不填则自动：reasoning=1 用 reason，否则用 full_sft）",
+    )
     parser.add_argument(
         "--save_weight", default="ppo_actor", type=str, help="保存权重的前缀名"
     )
@@ -413,6 +454,12 @@ if __name__ == "__main__":
     parser.add_argument("--grad_clip", type=float, default=1.0, help="梯度裁剪阈值")
     parser.add_argument("--log_interval", type=int, default=1, help="日志打印间隔")
     parser.add_argument("--save_interval", type=int, default=10, help="模型保存间隔")
+    parser.add_argument(
+        "--max_steps",
+        type=int,
+        default=-1,
+        help="每个epoch最多训练步数，<=0 表示跑完整轮",
+    )
 
     # ========== 模型架构参数 ==========
     parser.add_argument("--hidden_size", default=512, type=int, help="隐藏层维度")
@@ -433,7 +480,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--data_path",
         type=str,
-        default="../dataset/rlaif-mini.jsonl",
+        default=os.path.join(PROJECT_ROOT, "dataset", "rlaif-mini.jsonl"),
         help="RLAIF数据路径",
     )
 
@@ -463,8 +510,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--reward_model_path",
         type=str,
-        default="../../internlm2-1_8b-reward",
-        help="Reward模型路径",
+        default="internlm/internlm2-1_8b-reward",
+        help="Reward模型路径（本地路径或 HuggingFace 模型 ID）",
     )
 
     parser.add_argument(
@@ -482,21 +529,26 @@ if __name__ == "__main__":
     )
 
     args = parser.parse_args()
+    from_dir = args.from_dir or args.save_dir
     # ========== 1. 初始化环境和随机种子 ==========
     local_rank = init_distributed_mode()
     if dist.is_initialized():
         args.device = f"cuda:{local_rank}"
     setup_seed(42 + (dist.get_rank() if dist.is_initialized() else 0))
+    enable_cuda_fast_mode()
 
     # ========== 2. 配置目录、模型参数、检查ckp ==========
     os.makedirs(args.save_dir, exist_ok=True)
+    os.makedirs(args.checkpoint_dir, exist_ok=True)
     lm_config = MokioMindConfig(
         hidden_size=args.hidden_size,
         num_hidden_layers=args.num_hidden_layers,
         use_moe=bool(args.use_moe),
     )
     ckp_data = (
-        lm_checkpoint(lm_config, weight=args.save_weight, save_dir="../checkpoints")
+        lm_checkpoint(
+            lm_config, weight=args.save_weight, save_dir=args.checkpoint_dir
+        )
         if args.from_resume == 1
         else None
     )
@@ -521,25 +573,33 @@ if __name__ == "__main__":
         )
     # ========== 5. 初始化模型和数据 ==========
     # 📚 PPO模型架构
-    base_weight = "reason" if args.reasoning == 1 else "full_sft"
+    base_weight = args.from_weight or ("reason" if args.reasoning == 1 else "full_sft")
 
     # 📚 Actor模型（策略模型）
-    actor_model, tokenizer = init_model(lm_config, base_weight, device=args.device)
+    actor_model, tokenizer = init_model(
+        lm_config, base_weight, save_dir=from_dir, device=args.device
+    )
     tokenizer.padding_side = "left"  # PPO需要左侧padding
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
 
     # 📚 Old Actor模型（用于重要性采样）
-    old_actor_model, _ = init_model(lm_config, base_weight, device=args.device)
+    old_actor_model, _ = init_model(
+        lm_config, base_weight, save_dir=from_dir, device=args.device
+    )
     old_actor_model = old_actor_model.eval().requires_grad_(False)
 
     # 📚 Reference模型（用于KL惩罚）
-    ref_model, _ = init_model(lm_config, base_weight, device=args.device)
+    ref_model, _ = init_model(
+        lm_config, base_weight, save_dir=from_dir, device=args.device
+    )
     ref_model = ref_model.eval().requires_grad_(False)
 
     # 📚 Critic模型（价值函数）
     moe_suffix = "_moe" if lm_config.use_moe else ""
-    ckp = f"{args.save_dir}/{base_weight}_{lm_config.hidden_size}{moe_suffix}.pth"
+    ckp = os.path.join(
+        from_dir, f"{base_weight}_{lm_config.hidden_size}{moe_suffix}.pth"
+    )
     state_dict = torch.load(ckp, map_location=args.device)
     critic_model = CriticModel(lm_config)
     critic_model.load_state_dict(state_dict, strict=False)
@@ -559,9 +619,11 @@ if __name__ == "__main__":
         args.data_path, tokenizer, max_length=(args.max_seq_len + args.max_gen_len)
     )
     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
-    actor_optimizer = optim.AdamW(actor_model.parameters(), lr=args.learning_rate)
-    critic_optimizer = optim.AdamW(
-        critic_model.parameters(), lr=args.critic_learning_rate
+    actor_optimizer = build_adamw(
+        actor_model.parameters(), args.learning_rate, args.device
+    )
+    critic_optimizer = build_adamw(
+        critic_model.parameters(), args.critic_learning_rate, args.device
     )
     loader_for_count = DataLoader(
         train_ds, batch_size=args.batch_size, sampler=train_sampler
