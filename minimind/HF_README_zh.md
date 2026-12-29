@@ -188,6 +188,13 @@ Input Token IDs [B, S]
 
 ## 四、同题实测效果对比（真实输出节选）
 
+### 🎬 本地 Ollama 四模型同屏实测对比视频（`Pre-train` vs `SFT` vs `DPO` vs `LoRA`）
+
+<div align="center">
+  <video controls width="90%" src="https://huggingface.co/OttO20/minimind-26m/resolve/main/assets/video.mp4"></video>
+  <p><sub><i>本地 Ollama 四阶段模型同屏实测对比：Pre-train / Full SFT / DPO / LoRA Identity</i></sub></p>
+</div>
+
 用相同的 5 道固定测试题验收各阶段模型，能非常直观地看到每个训练阶段带来的变化：
 
 | 测试问题 | `pretrain`（预训练基座） | `sft`（全量指令微调） | `dpo`（偏好对齐） | `lora-identity`（身份微调） |

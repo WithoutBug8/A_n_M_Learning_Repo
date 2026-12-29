@@ -188,6 +188,13 @@ Random Initialization (25.83M)
 
 ## 4. Side-by-Side Evaluation Comparison (Actual Outputs)
 
+### 🎬 Local Ollama 4-Model Live Demo (`Pre-train` vs. `SFT` vs. `DPO` vs. `LoRA`)
+
+<div align="center">
+  <video controls width="90%" src="https://huggingface.co/OttO20/minimind-26m/resolve/main/assets/video.mp4"></video>
+  <p><sub><i>Live local Ollama comparison across all 4 stages: Pre-train, Full SFT, DPO, and LoRA Identity</i></sub></p>
+</div>
+
 Evaluating all stages on the same set of fixed prompts clearly demonstrates the effect of each training stage:
 
 | Prompt | `pretrain` (Base Model) | `sft` (Full SFT) | `dpo` (Preference Aligned) | `lora-identity` (Identity Tuned) |

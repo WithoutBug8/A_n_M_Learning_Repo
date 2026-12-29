@@ -42,6 +42,12 @@ This project implements a modern Large Language Model architecture (`MokioMind`:
 | **Stage 3: LoRA** | [`trainer/train_lora.py`](./trainer/train_lora.py) | `lora_identity.jsonl` (91 samples, r=8, 0.82% params) | **`2.25 → 0.24`** | [`minimind-26m-lora-identity/`](https://huggingface.co/OttO20/minimind-26m/tree/main/minimind-26m-lora-identity) |
 | **Stage 4: RL (WIP)** | [`train_grpo.py`](./trainer/train_grpo.py) / [`train_ppo.py`](./trainer/train_ppo.py) | `rlaif.jsonl` (implemented; further experiments ongoing) | — | — |
 
+### 🎬 4-Model Live Comparison Demo (`Pre-train` vs. `SFT` vs. `DPO` vs. `LoRA`)
+
+> Watch all 4 trained stages running side-by-side locally on Ollama:
+> - 📁 **Repo Video File**: [`notes/img/video.mp4`](./notes/img/video.mp4)
+> - 🤗 **Online Interactive Video Player**: [Watch on HuggingFace Model Card](https://huggingface.co/OttO20/minimind-26m#4-side-by-side-evaluation-comparison-actual-outputs)
+
 ---
 
 ## 2. Model Architecture
