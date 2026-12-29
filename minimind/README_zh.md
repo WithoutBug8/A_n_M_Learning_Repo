@@ -42,10 +42,9 @@
 | **Stage 3: LoRA** | [`trainer/train_lora.py`](./trainer/train_lora.py) | `lora_identity.jsonl` (91 条, r=8, 0.82% 参数) | **`2.25 → 0.24`** | [`minimind-26m-lora-identity/`](https://huggingface.co/OttO20/minimind-26m/tree/main/minimind-26m-lora-identity) |
 | **Stage 4: RL (实验)** | [`train_grpo.py`](./trainer/train_grpo.py) / [`train_ppo.py`](./trainer/train_ppo.py) | `rlaif.jsonl`（代码已实现，待后续继续实验） | — | — |
 
-### 🎬 四模型同屏实测对比视频（`Pre-train` vs `SFT` vs `DPO` vs `LoRA`）
+### 四模型同屏实测对比视频（`Pre-train` vs `SFT` vs `DPO` vs `LoRA`）
 
 > 本地 Ollama 同屏对比 4 个训练阶段的真实对话表现：
-> - 📁 **仓库视频文件**：[`notes/img/video.mp4`](./notes/img/video.mp4)
 > - 🤗 **在线直接播放**：[前往 HuggingFace 模型页观看内嵌视频](https://huggingface.co/OttO20/minimind-26m/blob/main/README_zh.md)
 
 ---
