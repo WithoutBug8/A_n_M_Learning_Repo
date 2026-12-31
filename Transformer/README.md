@@ -4,6 +4,10 @@
 - 课程来源：Bilibili的`炮哥带你学Transformer算法原理与实战`
 这是整个项目的架构图，需要我们花时间好好学习一下
 ![Transformer架构](./img/transformer_architecture.png)
+## 动手实践
+
+[PyTorch 手写 Transformer · 9 份作业](./Assignments/README.md) · [从 Python 第一课开始](./Assignments/00_python.ipynb)
+
 ## 目录
 
 1. [1_词嵌入方法.md](./1_词嵌入方法.md) — Transformer 模型的输入：词嵌入（Word Embedding）原理、语义空间与 PyTorch 实现
